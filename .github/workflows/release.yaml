@@ -40,7 +40,7 @@ jobs:
   # ---------------------------------------------------------------------------
   version:
     name: Resolve version
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       docker_tag: ${{ steps.resolve.outputs.docker_tag }}
@@ -49,7 +49,10 @@ jobs:
       # Runner labels — change here to update all jobs
       # GitHub-hosted: has a Docker daemon (the ARC k8s runners do not,
       # which broke 'Build binaries in Docker'); 4-core, so builds run longer.
-      runner_linux: ubuntu-latest
+      # Pinned rather than ubuntu-latest (now 26.04, where the workspace does
+      # not build natively; see ci.yaml) so releases keep the image v1.4.5
+      # was built on. The other Ubuntu jobs here are pinned to match.
+      runner_linux: ubuntu-24.04
       runner_macos_x64: macos-latest
       runner_macos_arm64: macos-latest
       runner_windows: windows-latest
@@ -353,7 +356,7 @@ jobs:
   upload-binaries:
     name: Upload to GCP (${{ matrix.platform }})
     needs: [version, build-linux, build-desktop]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     strategy:
@@ -394,7 +397,7 @@ jobs:
   # ---------------------------------------------------------------------------
   summary:
     name: Build Summary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [version, build-linux, build-desktop]
     if: always()
     permissions:
@@ -431,7 +434,7 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Draft GitHub Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [version, docker, upload-binaries]
     if: needs.version.outputs.is_release == 'true'
     permissions:
@@ -575,7 +578,7 @@ jobs:
   # ---------------------------------------------------------------------------
   update-homebrew-formula:
     name: Update Homebrew formula
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [version, release]
     if: needs.version.outputs.is_release == 'true' && needs.version.outputs.network == 'mainnet'
     steps:
