@@ -22,6 +22,11 @@ env:
   CARGO_NET_RETRY: 10
   RUSTUP_MAX_RETRIES: 10
   RUST_LOG: error
+  # ubuntu-latest is now ubuntu-26.04, whose C compiler targets AVX2 by default.
+  # mysten-mldsa-native-rs refuses to build its runtime-dispatch C with AVX2
+  # enabled (it would put ungated AVX2 in the portable fallback), so compile C
+  # dependencies for the plain x86-64 baseline, as ubuntu-24.04 did.
+  CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64
 
 jobs:
   build:
