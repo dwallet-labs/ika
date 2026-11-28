@@ -1,0 +1,174 @@
+name: Rayon hang repro
+
+# Debug-only stress for the 2026-11-24 mainnet epoch-start hang: a blocking
+# rayon call from a tokio worker whose job the idle global pool never ran.
+# Runs crates/dwallet-classgroups-types/examples/rayon_hang_stress.rs on the
+# large runner and, on a hang, uploads gdb stacks, a core with full DWARF,
+# the binary, and the probe verdict. Runs on push to this branch only; edit
+# the matrix or STRESS_DURATION_SECS and push again to re-run.
+
+on:
+  push:
+    branches: [debug/rayon-injection-hang]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: true
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+  RUST_BACKTRACE: 1
+  rust_stable: "1.99.1"
+  # The release profile strips debuginfo; keep full DWARF so a captured core
+  # shows rayon's queue and sleep state. Optimisation is unchanged.
+  CARGO_PROFILE_RELEASE_DEBUG: "2"
+  CARGO_PROFILE_RELEASE_STRIP: "none"
+  CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: "off"
+  STRESS_DURATION_SECS: "21600"
+
+jobs:
+  stress:
+    name: stress (${{ matrix.mode }})
+    runs-on: ika-k8s-large
+    # Build + 6 h of stress + time to write and compress a core.
+    timeout-minutes: 450
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Four independent 44-thread pools, one injector each: thousands
+          # of injections per second into pools at every stage of sleep.
+          - mode: synthetic
+            args: --pools 4 --rayon-threads 44
+          # The production call itself into one 44-thread global pool, as
+          # on a mainnet node (cores minus the 4 kept for tokio).
+          - mode: from-seed
+            args: --pools 1 --rayon-threads 44
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup SSH
+        uses: ./.github/actions/setup-ssh
+        with:
+          deploy-key: ${{ secrets.GH_DEPLOY_KEY }}
+
+      - name: Install Rust ${{ env.rust_stable }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.rust_stable }}
+
+      - name: Install build and debug dependencies
+        run: |
+          if command -v sudo >/dev/null; then SUDO=sudo; else SUDO=; fi
+          APT="-o Acquire::ForceIPv4=true"
+          for attempt in 1 2 3; do
+            $SUDO apt-get $APT update && \
+              $SUDO apt-get $APT install -y cmake clang pkg-config libssl-dev gdb zstd && break
+            echo "apt attempt $attempt failed; retrying in 15s" && sleep 15
+          done
+          command -v gdb >/dev/null || { echo "gdb missing after retries"; exit 1; }
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: rayon-hang-repro
+
+      - name: Build the stress harness
+        run: cargo build --locked --release -p dwallet-classgroups-types --example rayon_hang_stress
+
+      - name: Host facts
+        run: |
+          uname -a
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          echo "cgroup cpu.max: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a)"
+          echo "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+          echo "ptrace_scope: $(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo n/a)"
+          gdb --version | head -1
+          df -h "$RUNNER_TEMP" | tail -1
+
+      - name: Write the gdb runner
+        run: |
+          # The harness runs as gdb's child, so gdb may ptrace it under
+          # ptrace_scope=1. On a hang the harness raises SIGUSR2 and waits for
+          # the ack file; gdb dumps stacks and a core, touches the ack, and
+          # resumes it (without delivering the signal) for the probe.
+          cat > "$RUNNER_TEMP/under-gdb.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -u
+          dump="$1"; shift
+          mkdir -p "$dump"
+          export RAYON_HANG_GDB_ACK="$dump/gdb-ack"
+          gdb -q -batch \
+            -ex "set pagination off" -ex "set confirm off" -ex "set width 0" \
+            -ex "set print thread-events off" \
+            -ex "handle SIGPIPE nostop noprint pass" \
+            -ex "handle SIGUSR2 stop print nopass" \
+            -ex run \
+            -ex "set logging file $dump/stacks.txt" -ex "set logging overwrite on" \
+            -ex "set logging redirect on" -ex "set logging enabled on" \
+            -ex "info threads" \
+            -ex "thread apply all bt" \
+            -ex "print rayon_core::registry::THE_REGISTRY" \
+            -ex "set logging enabled off" \
+            -ex "generate-core-file $dump/core" \
+            -ex "shell touch $dump/gdb-ack" \
+            -ex continue \
+            --args "$@"
+          # gdb's exit status does not carry the harness's, so read its files:
+          # summary.txt only on a hang, no-hang.txt only on a clean finish.
+          if [ -f "$dump/summary.txt" ]; then exit 3; fi
+          if [ -f "$dump/no-hang.txt" ]; then exit 0; fi
+          echo "harness neither finished nor reported a hang (crashed?)"
+          exit 1
+          EOF
+          chmod +x "$RUNNER_TEMP/under-gdb.sh"
+
+      - name: Self-test the hang capture
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/under-gdb.sh" "$RUNNER_TEMP/selftest" \
+            target/release/examples/rayon_hang_stress --mode self-test --duration-secs 120 \
+            --dump-dir "$RUNNER_TEMP/selftest" 2>&1 | tee "$RUNNER_TEMP/selftest.log" || true
+          rm -f "$RUNNER_TEMP/selftest/core"
+          ok=1
+          grep -q "LOST JOB" "$RUNNER_TEMP/selftest/verdict.txt" 2>/dev/null || { ok=0; echo "::warning::self-test verdict missing or wrong"; }
+          grep -q "pool0-w" "$RUNNER_TEMP/selftest/stacks.txt" 2>/dev/null || { ok=0; echo "::warning::gdb did not capture rayon worker stacks"; }
+          [ "$ok" = 1 ] && echo "hang capture works"
+
+      - name: Stress (${{ matrix.mode }})
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/under-gdb.sh" "$RUNNER_TEMP/dump" \
+            target/release/examples/rayon_hang_stress --mode ${{ matrix.mode }} ${{ matrix.args }} \
+            --duration-secs "$STRESS_DURATION_SECS" --dump-dir "$RUNNER_TEMP/dump" \
+            2>&1 | tee "$RUNNER_TEMP/stress.log"
+
+      - name: Package the hang evidence
+        if: failure()
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p dump
+          if [ -f dump/core ]; then zstd -T0 -q --rm dump/core; fi
+          cp "$GITHUB_WORKSPACE/target/release/examples/rayon_hang_stress" dump/
+          zstd -T0 -q --rm dump/rayon_hang_stress
+          ls -la dump
+
+      - name: Upload evidence and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rayon-hang-${{ matrix.mode }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/dump
+            ${{ runner.temp }}/selftest
+            ${{ runner.temp }}/stress.log
+            ${{ runner.temp }}/selftest.log

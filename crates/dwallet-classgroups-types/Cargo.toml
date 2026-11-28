@@ -33,6 +33,9 @@ twopc_mpc = { workspace = true, features = ["parallel"] }
 [dev-dependencies]
 bcs.workspace = true
 sha2.workspace = true
+# examples/rayon_hang_stress.rs
+rayon.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints]
 workspace = true
