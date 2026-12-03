@@ -133,6 +133,7 @@ public fun contains(self: &BlsCommittee, validator_id: &ID): bool {
 /// Verifies an aggregate BLS signature is a certificate in the epoch
 /// The `signers_bitmap` represents which validators signed the certificate
 /// Returns successfully if signature is valid and meets quorum threshold, otherwise aborts
+#[allow(deprecated_usage)]
 public fun verify_certificate(
     self: &BlsCommittee,
     epoch: u64,

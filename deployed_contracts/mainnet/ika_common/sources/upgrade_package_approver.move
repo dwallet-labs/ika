@@ -75,6 +75,7 @@ public fun commit(self: &mut UpgradePackageApprover, receipt: &UpgradeReceipt, _
 
 // === Public Functions ===
 
+#[allow(deprecated_usage)]
 public fun approve_upgrade_package_by_witness<Witness: drop>(
     upgrade_package_approver: &mut UpgradePackageApprover,
     _: Witness,

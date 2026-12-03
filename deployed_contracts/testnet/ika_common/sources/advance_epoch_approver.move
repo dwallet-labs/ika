@@ -56,6 +56,7 @@ public fun destroy(self: AdvanceEpochApprover, _: &SystemObjectCap): Balance<IKA
 
 // === Public Functions ===
 
+#[allow(deprecated_usage)]
 public fun approve_advance_epoch_by_witness<Witness: drop>(
     advance_epoch_approver: &mut AdvanceEpochApprover,
     _: Witness,
