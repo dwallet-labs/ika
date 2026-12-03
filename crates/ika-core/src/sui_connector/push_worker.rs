@@ -15,17 +15,33 @@
 //! Bandwidth: scanning every Sui checkpoint requires a raw fetch; that cost
 //! is unchanged. Only Ika-touched objects (with their proofs) are kept; all
 //! non-Ika objects plus tx / effects are dropped.
+//!
+//! A checkpoint the scan cannot fold is retried as a pending gap
+//! (`pending_gaps`, in memory). One the pusher finally gives up on — dropped
+//! at the gap retry deadline, or sacrificed by a far-behind fast-forward — is
+//! recorded in the perpetual `sui_pusher_lost_checkpoints` table
+//! ([`LostCheckpoint`]) and re-folded from the checkpoint archive by the
+//! archive backfill, now and after every restart, with its snapshots pinned
+//! against the cache's retain window until they are superseded. A gap that
+//! exists but this binary cannot read — it fails to decode or to fold — is
+//! recorded earlier, on its first such failure, so a restart inside its retry
+//! window does not lose it. A later
+//! binary that can fold what this one could not therefore recovers it without a
+//! hardcoded list or an operator config change.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, stream};
 use ika_network::proof_provider::VerifiedObjectEntry;
 use ika_sui_client::archive::{ArchiveError, CheckpointArchive};
-use ika_sui_client::transport::{SuiTransport, TransportError};
+use ika_sui_client::grpc::{MAX_CHECKPOINT_OBJECT_STATES, is_object_state_cap_error};
+use ika_sui_client::transport::{SuiTransport, TransportError, fold_checkpoint_object_states};
 use ika_types::error::error_chain;
 use ika_types::messages_dwallet_mpc::IkaPackageConfig;
+use serde::{Deserialize, Serialize};
 use sui_light_client::proof::ocs::ModifiedObjectTree;
 use sui_types::TypeTag;
 use sui_types::base_types::{ObjectID, ObjectRef};
@@ -39,7 +55,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::authority::authority_perpetual_tables::AuthorityPerpetualTables;
-use crate::sui_connector::committee_store::{CommitteeStore, CommitteeTransition};
+use crate::sui_connector::committee_store::{
+    CommitteeStore, CommitteeTransition, SummaryVerifyError,
+};
 use crate::sui_connector::ocs_metrics::OcsMetrics;
 use crate::sui_connector::verified_state_cache::SharedVerifiedStateCache;
 use crate::sui_connector::watermark_guard::WatermarkGuard;
@@ -66,6 +84,138 @@ const ARCHIVE_BACKFILL_RETRY_MAX: Duration = Duration::from_secs(600);
 /// still current — one `get_object` per Ika object of the checkpoint, run
 /// inside the tick, so this caps how long one attempt can hold the scan.
 const ARCHIVE_BACKFILL_CURRENCY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Archive-backfill fetches in flight at once. A due checkpoint beyond this
+/// waits for a slot on a later tick, so a burst of recorded lost checkpoints
+/// (a pruned-at-head window can drop thousands) rolls through the archive
+/// instead of hitting it all at once.
+const MAX_CONCURRENT_BACKFILL_FETCHES: usize = 4;
+/// Most lost checkpoints recorded at once (see [`LostCheckpoint`]). A
+/// pruned-at-head window followed by a fast-forward can give up on thousands
+/// of checkpoints at mainnet rates; most of them carry no Ika object and are
+/// collected on their first successful backfill, so the cap only binds when
+/// the archive cannot serve them either. A loss past the cap is not recorded:
+/// it warns and counts in `pusher_lost_checkpoints_overflow_total`.
+const MAX_LOST_CHECKPOINTS: usize = 1_024;
+/// How long a recorded lost checkpoint is retried after the archive first
+/// answered NotFound for it. NotFound is the store's definitive answer, and
+/// the public stores ingest a checkpoint within minutes, so a NotFound that
+/// persists this long means the store has expired it (ordinary checkpoints
+/// are kept ~30 days).
+/// The record is then abandoned loudly. Operator-listed checkpoints never give
+/// up.
+const ARCHIVE_NOT_FOUND_GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often settled lost-checkpoint records are checked for collection: one
+/// pass over the cache for all of them.
+const LOST_CHECKPOINT_COLLECT_INTERVAL: Duration = Duration::from_secs(60);
+/// How long the node's own fullnode may go without reporting a checkpoint
+/// watermark past the pusher's before the pusher reports it as not advancing
+/// (see [`UpstreamWatch`]). Sui certifies several checkpoints a second, so a
+/// healthy fullnode never comes near it. The log text says "5 minutes"; keep
+/// it in step.
+const UPSTREAM_FROZEN_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How often [`IkaCheckpointPusher::run`] checks the fullnode's progress while
+/// a tick is running, so a tick held by a read that never returns cannot hold
+/// the report back with it.
+const UPSTREAM_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// Bound on one watermark probe. The probe is a single small RPC; the bound
+/// sits above the rate-limit gate's longest cooldown (30 s), so a throttled
+/// endpoint is a wait, not a failure. Without it a hung fullnode holds the
+/// tick forever, and holds the pusher's construction the same way.
+const WATERMARK_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The persisted record of one Sui checkpoint the pusher gave up on, or is
+/// about to — in the perpetual `sui_pusher_lost_checkpoints` table, keyed by
+/// sequence number.
+///
+/// Written when the pusher gives up on a pending gap (the retry deadline, or a
+/// far-behind fast-forward), and earlier for a gap that exists but this binary
+/// cannot read — the fullnode served it and it failed to decode or to fold, or
+/// the archive served a verified blob that failed to fold: on its first such
+/// failure (see `record_failing_gap`). The pending gap itself is in
+/// memory while the scan cursor is already persisted past it, so without the
+/// early record a restart inside the gap's retry window — when operators
+/// restart and upgrade nodes — loses it for good. The early record is not
+/// scheduled for the backfill in that process: the live gap retry stays the
+/// only path for the seq until the deadline, which schedules it, or a repair,
+/// which deletes the record and releases the pin. Only a restart in between
+/// turns it into a backfill, from the boot path like any other record.
+///
+/// A record is just a pointer: the checkpoint is re-folded from the archive by
+/// the archive backfill, which runs the full archive verification
+/// (`verify_archive_checkpoint`, then `build_entries`) and folds only objects
+/// the node's own fullnode still reports at exactly the archived reference.
+/// While the record exists its checkpoint is pinned against the verified
+/// cache's retain window, from boot (the connector stack pins every record
+/// when it builds the cache) and from the moment it is recorded at runtime.
+///
+/// The value layout is part of the database's rollback contract (see the
+/// column family): never change it in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LostCheckpoint {
+    /// Not folded from the archive yet. Never collected: no snapshot from it
+    /// exists yet, which is exactly why it is kept.
+    Pending {
+        /// Unix seconds of the archive's first NotFound answer since it last
+        /// served the checkpoint — the clock of the give-up
+        /// (`ARCHIVE_NOT_FOUND_GIVE_UP_AFTER`).
+        archive_not_found_since: Option<u64>,
+    },
+    /// The backfill settled. Kept, and its snapshots pinned, until no snapshot
+    /// from the checkpoint is left in the cache — every object it folded has
+    /// been superseded by a newer version. Deleting it on the fold alone would
+    /// unpin it at the next boot, and the next sweep would drop exactly what
+    /// was recovered.
+    Settled,
+}
+
+impl LostCheckpoint {
+    const NEW: Self = Self::Pending {
+        archive_not_found_since: None,
+    };
+}
+
+/// The recorded lost checkpoints in `perpetual`. A table that cannot be read
+/// degrades to an empty set with a warn rather than failing the boot: the
+/// records are a recovery aid, and the pusher records new losses regardless.
+pub fn load_lost_checkpoints(
+    perpetual: &AuthorityPerpetualTables,
+) -> BTreeMap<CheckpointSequenceNumber, LostCheckpoint> {
+    perpetual
+        .load_sui_pusher_lost_checkpoints()
+        .unwrap_or_else(|e| {
+            warn!(
+                error = ?e,
+                "the recorded lost checkpoints could not be read; they are neither pinned nor \
+                 backfilled by this process"
+            );
+            BTreeMap::new()
+        })
+}
+
+/// Unix seconds now, for the `*_timestamp_seconds` gauges.
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// The fullnode's checkpoint watermark, failing as `Network` once the probe
+/// passes [`WATERMARK_PROBE_TIMEOUT`].
+async fn probe_watermark(
+    transport: &dyn SuiTransport,
+) -> Result<CheckpointSequenceNumber, TransportError> {
+    tokio::time::timeout(
+        WATERMARK_PROBE_TIMEOUT,
+        transport.get_latest_checkpoint_sequence(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(TransportError::Network(format!(
+            "watermark probe passed its {WATERMARK_PROBE_TIMEOUT:?} deadline"
+        )))
+    })
+}
 
 pub struct IkaCheckpointPusher {
     /// Raw Sui transport used to fetch full checkpoints for proof
@@ -100,9 +250,14 @@ pub struct IkaCheckpointPusher {
     /// never regress state. A gap the fullnode keeps refusing is fetched
     /// from the checkpoint `archive` instead (same committee verification
     /// at fold time); only a gap that BOTH sources fail to serve until the
-    /// retry deadline is dropped with a loud warn. In-memory only: gaps are
-    /// lost on restart, where the on-chain uncompleted-session re-pull is
-    /// the backstop.
+    /// retry deadline is dropped with a loud warn. In-memory only, behind a
+    /// cursor already persisted past them: a gap is lost on restart, where
+    /// the on-chain uncompleted-session re-pull is the backstop — except one
+    /// that has failed to decode or fold, which is recorded in
+    /// `lost_checkpoints` on its first such failure, so the next boot
+    /// backfills it. A gap the pusher
+    /// gives up on is recorded (if it is not already) and handed to the
+    /// archive backfill.
     pending_gaps: BTreeMap<CheckpointSequenceNumber, PendingGap>,
     /// Verified-fallback source for gap checkpoints the fullnode pruned
     /// before the pusher could fetch them. The public Sui checkpoint stores
@@ -140,12 +295,193 @@ pub struct IkaCheckpointPusher {
     /// Whether the watermark-refusal warn has already fired for the current
     /// stretch. See [`Self::stall_warned`].
     watermark_refusal_warned: bool,
+    /// Whether the node's own fullnode is still advancing.
+    upstream: Arc<UpstreamWatch>,
     /// Checkpoints still to be re-folded from the archive (see
     /// [`Self::with_archive_backfill`]). Unlike `pending_gaps` these are
-    /// checkpoints far behind the cursor whose objects the node lost for good
-    /// — the fullnode pruned them before any fold succeeded — so they are
-    /// retried until they fold, never dropped.
+    /// checkpoints behind the cursor whose objects the node lost for good —
+    /// the fullnode pruned them before any fold succeeded — so they are
+    /// retried until they fold. Only a recorded lost checkpoint the archive no
+    /// longer holds is ever given up on (`ARCHIVE_NOT_FOUND_GIVE_UP_AFTER`).
     archive_backfill: BTreeMap<CheckpointSequenceNumber, BackfillState>,
+    /// The persisted lost-checkpoint records ([`LostCheckpoint`]), mirrored in
+    /// memory. Loaded at construction, added to when a pending gap first fails
+    /// to decode or fold and when the pusher gives up on a checkpoint, deleted
+    /// when a gap
+    /// recorded early is repaired, settled by the backfill and collected once
+    /// nothing from the checkpoint is left in the cache.
+    lost_checkpoints: BTreeMap<CheckpointSequenceNumber, LostCheckpoint>,
+    /// The operator's `sui-checkpoint-archive-backfill` list. Those seqs keep
+    /// the operator semantics even when also recorded: they never give up, and
+    /// collecting their record does not unpin them (the config pins them).
+    operator_backfill: BTreeSet<CheckpointSequenceNumber>,
+    /// When settled records were last checked for collection.
+    lost_checkpoints_collected_at: Instant,
+    /// Whether the record-full warn has fired for the current stretch at the
+    /// cap — the same transition latch as [`Self::stall_warned`]; the counter
+    /// carries the volume.
+    lost_overflow_warned: bool,
+    /// The Sui epoch (plus one; 0 = none yet) whose committee wait was last
+    /// logged ([`Self::log_committee_wait`]). A wait repeats on every retry
+    /// until the committee installs, and an installed committee never goes
+    /// missing again, so one line per epoch is the whole story. Atomic because
+    /// the fold path that logs it takes `&self`.
+    committee_wait_logged: AtomicU64,
+    /// The most object states a checkpoint read whole may fold into the tree
+    /// this worker builds from it ([`fold_checkpoint_object_states`]):
+    /// [`MAX_CHECKPOINT_OBJECT_STATES`], the proof provider's part-read cap.
+    /// A fullnode read is under the client's decode limit and stays far below
+    /// it; the bound is for a checkpoint read from the archive, which has no
+    /// size limit — a gap the fullnode answered as too large, or any gap or
+    /// lost checkpoint the archive serves. A field so tests can lower it.
+    max_checkpoint_object_states: usize,
+}
+
+/// Whether the node's own fullnode is still reporting new checkpoints. Its
+/// watermark advances several times a second, so one that has not advanced for
+/// [`UPSTREAM_FROZEN_AFTER`] — the probe fails, hangs or keeps answering
+/// heights the pusher already has — means the pusher gets nothing new from
+/// it. The lag gauges cannot say so: a failed probe ends the tick before they
+/// are updated, and an answering but stuck fullnode is measured against its
+/// own watermark.
+///
+/// Shared between the tick, which records every probe, and the timer in
+/// [`IkaCheckpointPusher::run`], which reports even while a tick is held by a
+/// read that never returns.
+struct UpstreamWatch {
+    progress: parking_lot::Mutex<UpstreamProgress>,
+    metrics: Arc<OcsMetrics>,
+    /// `true` from the frozen report until the recovery report: set and
+    /// cleared exactly where the report latch flips. See
+    /// [`IkaCheckpointPusher::upstream_frozen`].
+    frozen: tokio::sync::watch::Sender<bool>,
+    /// `true` from the first real advance this process sees — the watermark
+    /// past the cursor and above the previous answer, as `record` counts one —
+    /// and never cleared. See [`IkaCheckpointPusher::upstream_advanced`].
+    advanced: tokio::sync::watch::Sender<bool>,
+}
+
+struct UpstreamProgress {
+    /// The previous watermark the probe answered in this process. An advance
+    /// is an answer above the PREVIOUS one rather than above the highest ever
+    /// seen, so one inflated answer cannot make a healthy fullnode read frozen;
+    /// and above the scan cursor, so two stuck load-balanced backends
+    /// answering in turn, or a fullnode that fell back behind the cursor and
+    /// is climbing again, does not read as advancing. The first answer is only
+    /// a baseline.
+    last_seen: Option<CheckpointSequenceNumber>,
+    /// When the watermark last advanced; the pusher's start until it first
+    /// does. Tokio's clock, so tests drive it with paused time.
+    advanced_at: tokio::time::Instant,
+    /// How long the watermark had not advanced when it last did: the length
+    /// of the stretch a recovery report closes.
+    last_stall: Duration,
+    /// The latest probe's error, cleared by an answer.
+    last_error: Option<String>,
+    /// Whether the frozen error has fired for the current stretch: the same
+    /// transition latch as `stall_warned`.
+    frozen_reported: bool,
+}
+
+impl UpstreamWatch {
+    fn new(metrics: Arc<OcsMetrics>, first_watermark: Option<CheckpointSequenceNumber>) -> Self {
+        Self {
+            progress: parking_lot::Mutex::new(UpstreamProgress {
+                last_seen: first_watermark,
+                advanced_at: tokio::time::Instant::now(),
+                last_stall: Duration::ZERO,
+                last_error: None,
+                frozen_reported: false,
+            }),
+            metrics,
+            frozen: tokio::sync::watch::Sender::new(false),
+            advanced: tokio::sync::watch::Sender::new(false),
+        }
+    }
+
+    /// Record one watermark probe, taken with the scan cursor at `cursor`.
+    fn record(
+        &self,
+        probe: &Result<CheckpointSequenceNumber, TransportError>,
+        cursor: CheckpointSequenceNumber,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut progress = self.progress.lock();
+        match probe {
+            Ok(seq) => {
+                if *seq > cursor && progress.last_seen.is_some_and(|previous| *seq > previous) {
+                    progress.last_stall = now.saturating_duration_since(progress.advanced_at);
+                    progress.advanced_at = now;
+                    self.metrics
+                        .pusher_upstream_last_advance_timestamp_seconds
+                        .set(unix_now_secs());
+                    self.advanced
+                        .send_if_modified(|seen| !std::mem::replace(seen, true));
+                }
+                progress.last_seen = Some(*seq);
+                progress.last_error = None;
+            }
+            Err(e) => {
+                self.metrics.pusher_watermark_probe_failures_total.inc();
+                progress.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Report the fullnode as not advancing on the transition past
+    /// [`UPSTREAM_FROZEN_AFTER`] without an advance, and once more when it
+    /// advances again. `tick_running_for` is how long the current tick has
+    /// been running, when the report comes from outside it. Never changes what
+    /// the pusher does.
+    fn report(&self, tick_running_for: Option<Duration>) {
+        let now = tokio::time::Instant::now();
+        let mut progress = self.progress.lock();
+        let frozen_for = now.saturating_duration_since(progress.advanced_at);
+        let frozen = frozen_for >= UPSTREAM_FROZEN_AFTER;
+        if frozen == progress.frozen_reported {
+            return;
+        }
+        progress.frozen_reported = frozen;
+        self.frozen.send_replace(frozen);
+        let cursor = self.metrics.pusher_cursor_seq.get();
+        let last_seen_watermark = progress.last_seen.map_or_else(
+            || "none since this process started".to_owned(),
+            |seq| seq.to_string(),
+        );
+        if frozen {
+            // Why nothing advanced. A tick running for the whole stretch ran no
+            // probe in it: a read inside the tick has not returned. Otherwise
+            // the last probe's error, or answers at or below the cursor.
+            let cause = match (tick_running_for, &progress.last_error) {
+                (Some(running), _) if running >= UPSTREAM_FROZEN_AFTER => format!(
+                    "none: a read of the fullnode in the current pusher tick has not returned \
+                     for {}s",
+                    running.as_secs()
+                ),
+                (_, Some(error)) => error.clone(),
+                (_, None) => "none: the fullnode answers, but not past the pusher's cursor".into(),
+            };
+            error!(
+                cursor,
+                %last_seen_watermark,
+                frozen_secs = frozen_for.as_secs(),
+                last_probe_error = %cause,
+                pusher_tick_running_secs = tick_running_for.map(|running| running.as_secs()),
+                "Sui fullnode is not advancing: this node's Sui fullnode has not reported a \
+                 checkpoint past the checkpoint pusher's cursor for over 5 minutes, or has not \
+                 answered, so the pusher is getting no new Sui checkpoints from it. Check that the \
+                 fullnode is running, reachable and syncing (logged once until it advances again)"
+            );
+        } else {
+            info!(
+                cursor,
+                %last_seen_watermark,
+                was_frozen_secs = progress.last_stall.as_secs(),
+                "Sui fullnode is advancing again: it reports checkpoints past the checkpoint \
+                 pusher's cursor"
+            );
+        }
+    }
 }
 
 /// Retry state of one scanned-but-unfetchable checkpoint.
@@ -154,6 +490,20 @@ struct PendingGap {
     /// When the archive was last consulted for this gap, so archive fetches
     /// are paced at `ARCHIVE_RETRY_INTERVAL` instead of every 250ms tick.
     last_archive_attempt: Option<Instant>,
+    /// Whether a fullnode read of this checkpoint ever failed as too large.
+    /// Set on the first such answer and never cleared: a checkpoint never
+    /// changes, so the fullnode is not asked for it whole again — each such
+    /// read only makes the fullnode load the whole checkpoint once more. The
+    /// gap goes to the archive, whose read is bounded by
+    /// `max_checkpoint_object_states`, and at its deadline it is recorded
+    /// and dropped like any other gap.
+    observed_too_large: bool,
+    /// Whether the archive served this checkpoint with more object states
+    /// than `max_checkpoint_object_states`. A checkpoint never changes, so
+    /// the archive is not asked for it again during the gap's retry window;
+    /// the gap is recorded at its deadline and the backfill retries it at its
+    /// own pace.
+    archive_over_state_cap: bool,
 }
 
 type ArchiveFetch =
@@ -166,6 +516,16 @@ struct BackfillState {
     /// The archive fetch, run in its own task so a slow store never holds back
     /// the scan; the pusher only folds its result, on the tick it finishes.
     in_flight: Option<ArchiveFetch>,
+}
+
+impl BackfillState {
+    fn due(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            next_attempt: now,
+            in_flight: None,
+        }
+    }
 }
 
 /// Why one archive-backfill attempt failed; the metric label of
@@ -185,6 +545,12 @@ enum BackfillFailure {
     /// signature or artifacts digest), or an output object of it is not the
     /// object the checkpoint attests for its id.
     Verification,
+    /// The blob writes more object states than
+    /// `max_checkpoint_object_states`, so its tree is not built. Retried at
+    /// the backoff like any failure (an archive may have served a forged
+    /// blob), but not reported as a security event: an honest checkpoint
+    /// that large is refused the same way every time.
+    OverStateCap,
     /// The node's own fullnode could not say whether an object is current.
     CurrencyLookup,
 }
@@ -197,6 +563,7 @@ impl BackfillFailure {
             Self::ArchiveTimeout => "archive_timeout",
             Self::MissingCommittee => "missing_committee",
             Self::Verification => "verification",
+            Self::OverStateCap => "over_state_cap",
             Self::CurrencyLookup => "currency_lookup",
         }
     }
@@ -214,6 +581,9 @@ enum BackfillSettled {
     /// The checkpoint has no Ika object that is still current: none at all, or
     /// each was since modified, deleted or wrapped on chain.
     NothingToFold,
+    /// Given up: a recorded lost checkpoint the archive no longer holds (see
+    /// `ARCHIVE_NOT_FOUND_GIVE_UP_AFTER`). Nothing was folded.
+    Abandoned,
 }
 
 impl BackfillSettled {
@@ -222,6 +592,7 @@ impl BackfillSettled {
             Self::Folded => "folded",
             Self::AlreadyCached => "already_cached",
             Self::NothingToFold => "nothing_to_fold",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -247,6 +618,7 @@ impl IkaCheckpointPusher {
         ika_packages.insert(packages.ika_system_package_id);
 
         let watermark = WatermarkGuard::new();
+        let mut first_watermark = None;
         let cursor = match perpetual.get_sui_pusher_last_seq()? {
             Some(persisted) => {
                 info!(
@@ -258,14 +630,18 @@ impl IkaCheckpointPusher {
             None => {
                 // Watermark probe, not a summary fetch: a fullnode pruning at
                 // head NotFounds its own latest, which would fail node boot
-                // here.
-                let cursor = transport.get_latest_checkpoint_sequence().await?;
+                // here. Bounded like every probe, so a hung fullnode fails the
+                // construction (which the node retries) instead of holding it.
+                let cursor = probe_watermark(transport.as_ref())
+                    .await
+                    .inspect_err(|_| metrics.pusher_watermark_probe_failures_total.inc())?;
                 // The FIRST watermark observation of this process: there is no
                 // prior to meter it against — a node starting against a chain
                 // millions of checkpoints in must pass — so it seeds the
                 // guard's head, and the advance admitted after it is what the
                 // rate bound meters.
                 watermark.admit(cursor);
+                first_watermark = Some(cursor);
                 info!(
                     cursor,
                     "checkpoint pusher first start — initializing at upstream latest"
@@ -276,10 +652,17 @@ impl IkaCheckpointPusher {
         };
         metrics.pusher_cursor_seq.set(cursor as i64);
         metrics.pusher_lag_checkpoints.set(0);
+        // A node that stamped the clock at boot keeps that start.
+        metrics.start_pusher_upstream_clock();
         // Seed the cache's processed head so the reader's staleness tripwire
         // doesn't spuriously fire before the first poll tick advances it.
         cache.note_processed(cursor);
+        let lost_checkpoints = load_lost_checkpoints(&perpetual);
+        metrics
+            .pusher_lost_checkpoints
+            .set(lost_checkpoints.len() as i64);
 
+        let upstream = Arc::new(UpstreamWatch::new(metrics.clone(), first_watermark));
         Ok(Self {
             transport,
             perpetual,
@@ -295,17 +678,31 @@ impl IkaCheckpointPusher {
             pending_fast_forward: None,
             stall_warned: false,
             watermark_refusal_warned: false,
+            upstream,
             archive_backfill: BTreeMap::new(),
+            lost_checkpoints,
+            operator_backfill: BTreeSet::new(),
+            lost_checkpoints_collected_at: Instant::now(),
+            lost_overflow_warned: false,
+            committee_wait_logged: AtomicU64::new(0),
+            max_checkpoint_object_states: MAX_CHECKPOINT_OBJECT_STATES,
         })
     }
 
-    /// Re-fold `seqs` from the checkpoint archive, without moving the cursor.
+    /// Re-fold `seqs` — the operator's `sui-checkpoint-archive-backfill` list —
+    /// and every recorded lost checkpoint ([`LostCheckpoint`]) from the
+    /// checkpoint archive, without moving the cursor.
     ///
-    /// Each listed checkpoint is one the node needs but never folded: the
-    /// fold failed while the fullnode still served it, and the fullnode has
-    /// since pruned it, so neither the scan, the pending-gap repair (in-memory,
-    /// minutes) nor the proof provider (fullnode or this cache only) can bring
-    /// its objects back. The archive retains ordinary checkpoints far longer.
+    /// Each checkpoint is one the node needs but never folded: the fold
+    /// failed while the fullnode still served it, or the fullnode never served
+    /// it, and the fullnode has since pruned it, so neither the scan, the
+    /// pending-gap repair (in-memory, minutes) nor the proof provider (fullnode
+    /// or this cache only) can bring its objects back. The archive retains
+    /// ordinary checkpoints far longer. Checkpoints the pusher gives up on
+    /// while running are recorded and scheduled the same way
+    /// (`give_up_on_checkpoint`), so a restart resumes them here — as it does a
+    /// pending gap recorded on its first decode or fold failure that the
+    /// restart cut off before its deadline (`record_failing_gap`).
     ///
     /// Every attempt runs the archive-gap verification unchanged
     /// (`verify_archive_checkpoint`, then the fold-time verification inside
@@ -325,44 +722,64 @@ impl IkaCheckpointPusher {
     /// archive resolved. A seq above the cursor waits until the scan has
     /// passed it — the scan may fold it, or a far-behind fast-forward may skip
     /// it — and folding it first would move the cache's processed head past
-    /// the cursor. Attempts run at the top of every tick and are retried with
-    /// capped exponential backoff until they settle.
+    /// the cursor. Attempts run at the top of every tick, at most
+    /// `MAX_CONCURRENT_BACKFILL_FETCHES` at a time, and are retried with capped
+    /// exponential backoff until they settle.
+    ///
+    /// A record that settled in an earlier run but has no snapshot left is
+    /// backfilled again rather than collected: this boot cannot tell whether
+    /// its objects were superseded (the backfill then settles with nothing to
+    /// fold and the record is collected) or evicted by something that did not
+    /// honour the pin, such as a rolled-back binary (the backfill folds them
+    /// again).
     pub fn with_archive_backfill(mut self, seqs: BTreeSet<CheckpointSequenceNumber>) -> Self {
-        if seqs.is_empty() {
+        self.operator_backfill = seqs.clone();
+        // The connector stack already pinned every record when it built the
+        // cache; idempotent here, for a cache built without them.
+        for seq in self.lost_checkpoints.keys() {
+            self.cache.pin_checkpoint(*seq);
+        }
+        let all: BTreeSet<CheckpointSequenceNumber> = seqs
+            .iter()
+            .chain(self.lost_checkpoints.keys())
+            .copied()
+            .collect();
+        if all.is_empty() {
             return self;
         }
         if self.archive.is_none() {
             info!(
                 ?seqs,
+                recorded = self.lost_checkpoints.len(),
                 "no Sui checkpoint archive is configured; skipping the archive backfill"
             );
             return self;
         }
+        let cached = self.cache.checkpoints_with_snapshots(&all);
         let now = Instant::now();
-        for seq in seqs {
-            let cached = self.cache.snapshots_from_checkpoint(seq);
-            if cached > 0 {
+        for seq in all {
+            let recorded = self.lost_checkpoints.get(&seq).copied();
+            if cached.contains(&seq) {
                 info!(
                     seq,
-                    cached, "archive backfill skipped: the checkpoint's objects are already cached"
+                    recorded = recorded.is_some(),
+                    "archive backfill skipped: the checkpoint's objects are already cached"
                 );
                 self.record_backfill_settled(BackfillSettled::AlreadyCached);
+                self.settle_lost_checkpoint(seq, BackfillSettled::AlreadyCached);
                 continue;
+            }
+            if recorded == Some(LostCheckpoint::Settled) {
+                self.update_lost_checkpoint(seq, LostCheckpoint::NEW);
             }
             info!(
                 seq,
                 cursor = self.cursor,
                 deferred_until_scanned = seq > self.cursor,
+                recorded = recorded.is_some(),
                 "archive backfill scheduled"
             );
-            self.archive_backfill.insert(
-                seq,
-                BackfillState {
-                    failures: 0,
-                    next_attempt: now,
-                    in_flight: None,
-                },
-            );
+            self.archive_backfill.insert(seq, BackfillState::due(now));
         }
         self.metrics
             .pusher_backfill_pending
@@ -370,11 +787,318 @@ impl IkaCheckpointPusher {
         self
     }
 
+    /// Record `seq` — a pending gap below the cursor — as lost: persist the
+    /// record and pin the checkpoint, before anything can fold it, so the
+    /// first sweep after the fold keeps it. Does NOT schedule the archive
+    /// backfill; that is [`Self::give_up_on_checkpoint`]. Persisted, so a
+    /// restart pins and backfills it (`with_archive_backfill`) even if this
+    /// process never gave up on it.
+    ///
+    /// Two callers: a pending gap's first failure that says this binary cannot
+    /// read a checkpoint that exists ([`Self::record_failing_gap`] — the live
+    /// gap retry keeps trying it, and stays the only path for the seq in this
+    /// process), and every give-up. Returns whether `seq` is recorded and not
+    /// scheduled for the backfill yet, by this call or an earlier one.
+    ///
+    /// Not recorded: anything when no archive resolved (nothing could re-fold
+    /// it, and a drop is already counted), a seq already scheduled (an
+    /// operator entry, which the backfill already owns), and a seq past the
+    /// cap (`MAX_LOST_CHECKPOINTS`), which warns and counts instead.
+    fn record_lost_checkpoint(
+        &mut self,
+        seq: CheckpointSequenceNumber,
+        cause: &'static str,
+    ) -> bool {
+        if self.archive.is_none() || self.archive_backfill.contains_key(&seq) {
+            return false;
+        }
+        if self.lost_checkpoints.contains_key(&seq) {
+            return true;
+        }
+        if self.lost_checkpoints.len() >= MAX_LOST_CHECKPOINTS {
+            self.metrics.pusher_lost_checkpoints_overflow_total.inc();
+            if !self.lost_overflow_warned {
+                warn!(
+                    seq,
+                    cause,
+                    cap = MAX_LOST_CHECKPOINTS,
+                    "the lost-checkpoint record is full: this checkpoint is NOT recorded and will \
+                     not be backfilled from the archive; further losses count in \
+                     ika_ocs_pusher_lost_checkpoints_overflow_total until records are collected \
+                     (logged once per stretch)"
+                );
+                self.lost_overflow_warned = true;
+            }
+            return false;
+        }
+        self.lost_overflow_warned = false;
+        if let Err(e) = self
+            .perpetual
+            .put_sui_pusher_lost_checkpoint(seq, LostCheckpoint::NEW)
+        {
+            warn!(
+                seq,
+                error = ?e,
+                "failed to persist the lost-checkpoint record; it is backfilled by this process only"
+            );
+        }
+        self.lost_checkpoints.insert(seq, LostCheckpoint::NEW);
+        // Before anything can fold it, so the first sweep after the fold keeps
+        // it.
+        self.cache.pin_checkpoint(seq);
+        self.metrics
+            .pusher_lost_checkpoints
+            .set(self.lost_checkpoints.len() as i64);
+        info!(
+            seq,
+            cause,
+            "recorded the checkpoint as lost: persisted and pinned, so a restart backfills it \
+             from the archive"
+        );
+        true
+    }
+
+    /// A pending gap failed in a way that says the checkpoint exists but this
+    /// binary cannot read it; the gap is retried until its deadline. Record it
+    /// now ([`Self::record_lost_checkpoint`]): the gap lives in memory behind a
+    /// persisted cursor, so a restart before the deadline would lose it. The
+    /// triggers (`cause`):
+    ///
+    /// - `first_fold_failure`: the fullnode served it and the fold failed;
+    /// - `first_decode_failure`: the fullnode served it and this binary could
+    ///   not decode it — `get_full_checkpoint` failed with
+    ///   [`TransportError::Encoding`], the shape that lost mainnet checkpoint
+    ///   342064089 (a `TransactionExpiration` variant v1.4.1 did not know).
+    ///   Recorded at the scan's first fetch, else at the first retry;
+    /// - `first_archive_fold_failure`: the archive served a blob that passed
+    ///   `verify_archive_checkpoint` and the fold still failed.
+    ///
+    /// Any other fetch failure — NotFound, a network error, a timeout, a rate
+    /// limit — keeps the deadline-only rule, so a slow or pruning fullnode
+    /// writes no records. A no-op once recorded, so only the first failure
+    /// writes. At the cap it is skipped quietly: the gap is not lost yet, and a
+    /// give-up at the deadline counts the overflow if it comes to that. For a
+    /// deterministic failure (a binary that cannot decode a new type fails on
+    /// every checkpoint carrying it) the early records are the ones the
+    /// deadline would write, only sooner, so the cap fills no faster and the
+    /// same losses overflow; a transient failure holds a slot it gives back on
+    /// repair, for at most the retry window.
+    fn record_failing_gap(&mut self, seq: CheckpointSequenceNumber, cause: &'static str) {
+        if self.lost_checkpoints.len() < MAX_LOST_CHECKPOINTS {
+            self.record_lost_checkpoint(seq, cause);
+        }
+    }
+
+    /// Give up on `seq` — a pending gap below the cursor, dropped at its
+    /// retry deadline or sacrificed by a far-behind fast-forward: record it
+    /// unless its first decode or fold failure already did, and schedule its
+    /// archive backfill, due at once (the scan has passed it).
+    fn give_up_on_checkpoint(&mut self, seq: CheckpointSequenceNumber, cause: &'static str) {
+        if !self.record_lost_checkpoint(seq, cause) {
+            return;
+        }
+        self.archive_backfill
+            .insert(seq, BackfillState::due(Instant::now()));
+        self.metrics
+            .pusher_backfill_pending
+            .set(self.archive_backfill.len() as i64);
+        info!(
+            seq,
+            cause, "gave up on the lost checkpoint; it is backfilled from the archive now"
+        );
+    }
+
+    /// A pending gap was repaired before its deadline — folded from the
+    /// fullnode or from the archive, as gaps were before lost checkpoints were
+    /// recorded at all. Delete the record its first decode or fold failure
+    /// wrote, if any, and release its pin unless the operator's list pins the
+    /// seq too:
+    /// the gap's snapshots are as current as anything the scan folds and age
+    /// with the window like them (the singleton anchors are pinned by id
+    /// anyway). Otherwise every transient fold failure — `MissingCommittee`
+    /// at each Sui epoch boundary — would leave a record and a pin behind.
+    fn forget_repaired_gap(&mut self, seq: CheckpointSequenceNumber) {
+        if self.lost_checkpoints.contains_key(&seq) {
+            self.forget_lost_checkpoint(seq);
+            info!(
+                seq,
+                "the gap was repaired: deleted the lost-checkpoint record its first failure wrote"
+            );
+        }
+    }
+
+    /// Persist a changed record.
+    fn update_lost_checkpoint(&mut self, seq: CheckpointSequenceNumber, record: LostCheckpoint) {
+        if self.lost_checkpoints.get(&seq) == Some(&record) {
+            return;
+        }
+        if let Err(e) = self.perpetual.put_sui_pusher_lost_checkpoint(seq, record) {
+            warn!(seq, error = ?e, "failed to persist a lost-checkpoint record update");
+        }
+        self.lost_checkpoints.insert(seq, record);
+    }
+
+    /// Delete a record and release its pin — unless the operator's list pins
+    /// the seq too.
+    fn forget_lost_checkpoint(&mut self, seq: CheckpointSequenceNumber) {
+        if self.lost_checkpoints.remove(&seq).is_none() {
+            return;
+        }
+        if let Err(e) = self.perpetual.delete_sui_pusher_lost_checkpoint(seq) {
+            warn!(seq, error = ?e, "failed to delete a lost-checkpoint record");
+        }
+        if !self.operator_backfill.contains(&seq) {
+            self.cache.unpin_checkpoint(seq);
+        }
+        self.metrics
+            .pusher_lost_checkpoints
+            .set(self.lost_checkpoints.len() as i64);
+    }
+
+    /// The backfill of `seq` settled: keep the record (now `Settled`) while a
+    /// snapshot from it is in the cache, collect it otherwise — nothing to
+    /// fold, or every object it would have kept is already cached at a newer
+    /// checkpoint. A no-op for a seq that is not recorded.
+    fn settle_lost_checkpoint(&mut self, seq: CheckpointSequenceNumber, settled: BackfillSettled) {
+        if !self.lost_checkpoints.contains_key(&seq) {
+            return;
+        }
+        if settled == BackfillSettled::NothingToFold
+            || self.cache.snapshots_from_checkpoint(seq) == 0
+        {
+            self.forget_lost_checkpoint(seq);
+            info!(
+                seq,
+                outcome = settled.label(),
+                "lost-checkpoint record collected: no snapshot from it is left to keep"
+            );
+        } else {
+            self.update_lost_checkpoint(seq, LostCheckpoint::Settled);
+        }
+    }
+
+    /// Collect every settled record none of whose snapshots is left in the
+    /// cache — each object it folded has been superseded by a newer version,
+    /// so its pin keeps nothing. One pass over the cache for all of them, at
+    /// most every `LOST_CHECKPOINT_COLLECT_INTERVAL`. A pending record is never
+    /// collected here: it has no snapshot because it has not folded yet.
+    fn collect_lost_checkpoints(&mut self) {
+        self.lost_checkpoints_collected_at = Instant::now();
+        let settled: BTreeSet<CheckpointSequenceNumber> = self
+            .lost_checkpoints
+            .iter()
+            .filter(|(_, record)| **record == LostCheckpoint::Settled)
+            .map(|(seq, _)| *seq)
+            .collect();
+        let still_cached = self.cache.checkpoints_with_snapshots(&settled);
+        for seq in settled.difference(&still_cached) {
+            self.forget_lost_checkpoint(*seq);
+            info!(
+                seq,
+                "lost-checkpoint record collected: every snapshot from it has been superseded"
+            );
+        }
+    }
+
+    /// Note a NotFound answer from the archive for `seq` and say whether the
+    /// record's give-up time has come. Only recorded, still-pending,
+    /// non-operator seqs ever give up.
+    fn archive_not_found_expired(&mut self, seq: CheckpointSequenceNumber) -> bool {
+        if self.operator_backfill.contains(&seq) {
+            return false;
+        }
+        let Some(LostCheckpoint::Pending {
+            archive_not_found_since,
+        }) = self.lost_checkpoints.get(&seq).copied()
+        else {
+            return false;
+        };
+        let now = unix_seconds_now();
+        match archive_not_found_since {
+            Some(since) => now.saturating_sub(since) >= ARCHIVE_NOT_FOUND_GIVE_UP_AFTER.as_secs(),
+            None => {
+                self.update_lost_checkpoint(
+                    seq,
+                    LostCheckpoint::Pending {
+                        archive_not_found_since: Some(now),
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// The archive served `seq`: it holds the checkpoint, so restart the
+    /// give-up clock of its record.
+    fn note_archive_served(&mut self, seq: CheckpointSequenceNumber) {
+        if let Some(LostCheckpoint::Pending {
+            archive_not_found_since: Some(_),
+        }) = self.lost_checkpoints.get(&seq)
+        {
+            self.update_lost_checkpoint(seq, LostCheckpoint::NEW);
+        }
+    }
+
+    /// Give up on a recorded lost checkpoint the archive no longer holds: stop
+    /// the backfill, delete the record, release the pin. Loud — the objects
+    /// only that checkpoint wrote stay missing from the cache until their next
+    /// mutation.
+    fn abandon_lost_checkpoint(&mut self, seq: CheckpointSequenceNumber, detail: &str) {
+        self.archive_backfill.remove(&seq);
+        self.metrics
+            .pusher_backfill_pending
+            .set(self.archive_backfill.len() as i64);
+        self.record_backfill_settled(BackfillSettled::Abandoned);
+        self.forget_lost_checkpoint(seq);
+        warn!(
+            seq,
+            give_up_after = ?ARCHIVE_NOT_FOUND_GIVE_UP_AFTER,
+            error = detail,
+            "archive backfill abandoned: the archive has answered NotFound for this recorded lost \
+             checkpoint since longer than the give-up window, so it no longer holds it (public \
+             stores keep ordinary checkpoints about 30 days); objects only this checkpoint wrote \
+             stay missing from the verified cache until their next mutation"
+        );
+    }
+
+    /// Whether the node's own fullnode is reported as not advancing: `true`
+    /// from the frozen `ERROR` until the recovery `INFO`, flipped exactly
+    /// where that report latch flips.
+    pub fn upstream_frozen(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.upstream.frozen.subscribe()
+    }
+
+    /// Whether the node's own fullnode has advanced at least once since this
+    /// process started: `false` until the first real advance, then `true` for
+    /// good. Until then [`Self::upstream_frozen`] cannot speak yet — it reports
+    /// a freeze only after `UPSTREAM_FROZEN_AFTER` without an advance — so a
+    /// reader that must not trust a frozen fullnode waits for this first.
+    pub fn upstream_advanced(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.upstream.advanced.subscribe()
+    }
+
     pub async fn run(mut self) {
+        let upstream = self.upstream.clone();
         let mut tick = tokio::time::interval(self.poll_interval);
+        let mut check = tokio::time::interval(UPSTREAM_CHECK_INTERVAL);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if let Err(e) = self.advance().await {
+            let started = tokio::time::Instant::now();
+            let advance = self.advance();
+            tokio::pin!(advance);
+            // A read of the fullnode inside the tick has no deadline of its
+            // own (the scan's and the gap retries' checkpoint fetches, the
+            // fast-forward's committee capture), so the tick can be held for
+            // as long as the fullnode keeps one open. The report must not
+            // wait for it.
+            let result = loop {
+                tokio::select! {
+                    result = &mut advance => break result,
+                    _ = check.tick() => upstream.report(Some(started.elapsed())),
+                }
+            };
+            if let Err(e) = result {
                 warn!(
                     error = %error_chain(&e),
                     "checkpoint pusher tick failed; will retry"
@@ -388,6 +1112,9 @@ impl IkaCheckpointPusher {
         // its own task), so it runs ahead of everything that can end the tick.
         self.drive_archive_backfill().await;
         self.retry_pending_gaps().await;
+        if self.lost_checkpoints_collected_at.elapsed() >= LOST_CHECKPOINT_COLLECT_INTERVAL {
+            self.collect_lost_checkpoints();
+        }
 
         // Disarm the previous tick's fast-forward proposal HERE, before the
         // probe can fail and before a sample can be refused: confirmation must
@@ -400,7 +1127,12 @@ impl IkaCheckpointPusher {
         // through the fullnode's availability window, so a fullnode pruning at
         // head NotFounds its own latest and aborts this tick — permanently,
         // while the window stays empty. The height watermark survives pruning.
-        let latest_seq = self.transport.get_latest_checkpoint_sequence().await?;
+        // Recorded BEFORE a failed probe ends the tick, so a fullnode that
+        // stopped answering is reported like one that stopped advancing.
+        let probe = probe_watermark(self.transport.as_ref()).await;
+        self.upstream.record(&probe, self.cursor);
+        self.upstream.report(None);
+        let latest_seq = probe?;
 
         // Legacy lag flag: a moving cursor can still remain behind upstream.
         // Last-progress time separately identifies a stopped scanner. Lag
@@ -538,16 +1270,25 @@ impl IkaCheckpointPusher {
                     .as_secs() as i64,
             );
             let _ = self.perpetual.put_sui_pusher_last_seq(new_cursor);
-            // Gaps inside the sacrificed span go with it (covered by the
-            // fast-forward warn above) — but each is still a permanent loss,
-            // so they count toward the drop alarm.
-            let gaps_before_sacrifice = self.pending_gaps.len();
-            self.pending_gaps.retain(|&seq, _| seq > new_cursor);
-            let sacrificed = gaps_before_sacrifice - self.pending_gaps.len();
-            if sacrificed > 0 {
+            // Pending gaps are given up on with the jump (covered by the
+            // fast-forward warn above). They sit below the old cursor, in the
+            // span the scan did reach, so each is a single known loss like a
+            // gap dropped at its deadline: counted toward the drop alarm and
+            // recorded (if a decode or fold failure has not already) and
+            // scheduled for the archive backfill — a gap too large to read
+            // whole from the fullnode included: the backfill's read is
+            // bounded by `max_checkpoint_object_states`. The skipped span
+            // itself was never fetched and is not recorded: it is the
+            // fast-forward's deliberate sacrifice, unbounded in size.
+            let kept = self.pending_gaps.split_off(&new_cursor.saturating_add(1));
+            let sacrificed = std::mem::replace(&mut self.pending_gaps, kept);
+            if !sacrificed.is_empty() {
                 self.metrics
                     .pusher_gap_dropped_total
-                    .inc_by(sacrificed as u64);
+                    .inc_by(sacrificed.len() as u64);
+                for seq in sacrificed.into_keys() {
+                    self.give_up_on_checkpoint(seq, "fast_forward");
+                }
             }
         }
 
@@ -563,9 +1304,10 @@ impl IkaCheckpointPusher {
             // fetches without advancing their cursors or caching their data.
             .buffered(MAX_CONCURRENT_CHECKPOINT_FETCHES);
         while let Some((seq, result)) = checkpoints.next().await {
-            match result {
+            let undecodable = match result {
                 Ok(data) => {
                     self.fold_checkpoint(seq, &data)?;
+                    false
                 }
                 Err(e) => {
                     self.metrics.pusher_fetch_failures_total.inc();
@@ -579,12 +1321,16 @@ impl IkaCheckpointPusher {
                         error = ?e,
                         "full-checkpoint fetch failed; queued as a pending gap"
                     );
-                    self.pending_gaps.entry(seq).or_insert_with(|| PendingGap {
+                    let gap = self.pending_gaps.entry(seq).or_insert_with(|| PendingGap {
                         first_seen: Instant::now(),
                         last_archive_attempt: None,
+                        observed_too_large: false,
+                        archive_over_state_cap: false,
                     });
+                    gap.observed_too_large |= matches!(e, TransportError::TooLarge(_));
+                    matches!(e, TransportError::Encoding(_))
                 }
-            }
+            };
             self.cursor = seq;
             self.metrics.pusher_cursor_seq.set(seq as i64);
             self.metrics.pusher_last_progress_timestamp_seconds.set(
@@ -595,6 +1341,13 @@ impl IkaCheckpointPusher {
             );
             if let Err(e) = self.perpetual.put_sui_pusher_last_seq(seq) {
                 warn!(seq, error = ?e, "failed to persist pusher cursor");
+            }
+            // The fullnode served the checkpoint and this binary could not
+            // decode it: the earliest moment it is known to be unreadable,
+            // recorded once the cursor has passed it (see
+            // `record_failing_gap`).
+            if undecodable {
+                self.record_failing_gap(seq, "first_decode_failure");
             }
         }
         // The cache reflects every checkpoint up to the cursor now — including
@@ -653,6 +1406,11 @@ impl IkaCheckpointPusher {
     ///    unconditionally — an emptied or altered object set produces a tree
     ///    root the committee never signed, so "no Ika objects on this
     ///    checkpoint" cannot be forged.
+    ///
+    /// The archive has no size limit, so before the tree is built the blob's
+    /// object states are counted ([`Self::checkpoint_artifacts`]), and a blob
+    /// with more than `max_checkpoint_object_states` is refused with the cap
+    /// error (`is_object_state_cap_error`) instead.
     fn verify_archive_checkpoint(
         &self,
         seq: CheckpointSequenceNumber,
@@ -665,10 +1423,24 @@ impl IkaCheckpointPusher {
                 summary.sequence_number()
             );
         }
-        let artifacts = CheckpointArtifacts::from(data);
+        let artifacts = self.checkpoint_artifacts(data)?;
         let tree = ModifiedObjectTree::new(&artifacts)
             .map_err(|e| anyhow::anyhow!("ModifiedObjectTree over archive blob: {e}"))?;
         self.verify_before_fold(summary, &tree, true)
+    }
+
+    /// Sui's `CheckpointArtifacts` of `data`, from its object states folded
+    /// with the written-version check and the object-state cap
+    /// ([`fold_checkpoint_object_states`]) — the same artifacts
+    /// `CheckpointArtifacts::from` builds, but a version written twice is
+    /// refused with an error and the fold is bounded. Every tree this worker
+    /// builds goes through it.
+    fn checkpoint_artifacts(
+        &self,
+        data: &CheckpointData,
+    ) -> Result<CheckpointArtifacts, TransportError> {
+        fold_checkpoint_object_states(data, self.max_checkpoint_object_states)
+            .map(CheckpointArtifacts::from_object_states)
     }
 
     /// Retry every pending gap once. A gap that materializes is folded late
@@ -677,17 +1449,48 @@ impl IkaCheckpointPusher {
     /// instead (paced at `ARCHIVE_RETRY_INTERVAL`, capped per tick) and
     /// folded through the same committee verification. Only a gap that BOTH
     /// sources fail to serve until the deadline is dropped with a loud warn
-    /// and counted (`pusher_gap_dropped_total`) — a permanent cache gap
-    /// that can pin an epoch close (issue #2018). Fold failures stay
-    /// pending rather than dropping immediately because they are not all
-    /// deterministic: `verify_before_fold` fails with MissingCommittee
-    /// while the checkpoint's epoch committee hasn't installed yet (follower
-    /// lag at a Sui epoch boundary, or a restart near one) — exactly the
-    /// transient the in-order scan path retries by pinning its cursor. A
-    /// genuinely deterministic failure warns once per tick and expires at
-    /// the same deadline. After a drop, objects whose only mutation rode
-    /// the checkpoint stay missing from the cache until a later mutation or
-    /// a consumer's network fallback repairs them.
+    /// and counted (`pusher_gap_dropped_total`) — and recorded as a lost
+    /// checkpoint ([`LostCheckpoint`]) and scheduled for the archive backfill
+    /// (`give_up_on_checkpoint`), which keeps re-folding it, across restarts,
+    /// until it folds or the archive expires it; without that it is a
+    /// permanent cache gap that can pin an epoch close (issue #2018).
+    ///
+    /// A gap the fullnode answered as too large to read whole
+    /// ([`TransportError::TooLarge`]) is not read from the fullnode again: a
+    /// checkpoint never changes, and each read makes the fullnode load all of
+    /// it. It goes to the archive like a gap the fullnode refuses. The
+    /// archive read has no size limit, so every archive blob, for any gap or
+    /// lost checkpoint, is bounded by `max_checkpoint_object_states` before
+    /// its tree is built; a blob over it is not fetched again for the gap,
+    /// which the deadline then records like any other.
+    ///
+    /// Fold failures stay pending rather than dropping immediately because
+    /// they are not all deterministic: `verify_before_fold` fails with
+    /// MissingCommittee while the checkpoint's epoch committee hasn't
+    /// installed yet (follower lag at a Sui epoch boundary, or a restart near
+    /// one) — exactly the transient the in-order scan path retries by pinning
+    /// its cursor. A genuinely deterministic failure warns once per tick and
+    /// expires at the same deadline — and stays recorded, so a later binary
+    /// that can fold it recovers it from the archive. Until a backfill folds
+    /// it, objects whose only mutation rode the checkpoint stay missing from
+    /// the cache unless a later mutation or a consumer's network fallback
+    /// repairs them.
+    ///
+    /// The record of a gap that exists but this binary cannot read is written
+    /// on its FIRST such failure, not at the deadline (`record_failing_gap`):
+    /// a fullnode fold failure, a fullnode fetch that fails to DECODE
+    /// ([`TransportError::Encoding`] — the shape that lost mainnet checkpoint
+    /// 342064089; decoding happens inside `get_full_checkpoint`, so that
+    /// checkpoint never reached the fold), or a verified archive blob that
+    /// fails to fold. The scan cursor is already persisted past the gap, so a
+    /// restart inside the retry window — exactly when operators restart and
+    /// upgrade nodes — would otherwise lose it for good. Every other fetch
+    /// failure keeps the deadline-only rule. The record is not scheduled for
+    /// the backfill here, so the live retry stays the only path for the seq in
+    /// this process; the deadline schedules it, and the next boot schedules it
+    /// if a restart comes first. A gap repaired before its deadline — from the
+    /// fullnode or from the archive — deletes that record and releases its pin
+    /// (`forget_repaired_gap`), so a transient failure leaves nothing behind.
     async fn retry_pending_gaps(&mut self) {
         const GAP_RETRY_DEADLINE: Duration = Duration::from_secs(600);
         // How long to give the fullnode alone before consulting the archive.
@@ -722,19 +1525,40 @@ impl IkaCheckpointPusher {
         let mut archive_attempts_this_tick = 0usize;
         let seqs: Vec<CheckpointSequenceNumber> = self.pending_gaps.keys().copied().collect();
         for seq in seqs.into_iter().take(FULLNODE_ATTEMPTS_PER_TICK) {
-            let Some((first_seen, last_archive_attempt)) = self
-                .pending_gaps
-                .get(&seq)
-                .map(|gap| (gap.first_seen, gap.last_archive_attempt))
+            let Some((
+                first_seen,
+                last_archive_attempt,
+                observed_too_large,
+                archive_over_state_cap,
+            )) = self.pending_gaps.get(&seq).map(|gap| {
+                (
+                    gap.first_seen,
+                    gap.last_archive_attempt,
+                    gap.observed_too_large,
+                    gap.archive_over_state_cap,
+                )
+            })
             else {
                 continue;
             };
             let expired = first_seen.elapsed() > GAP_RETRY_DEADLINE;
-            match self.transport.get_full_checkpoint(seq).await {
+            // A checkpoint the fullnode answered as too large never shrinks:
+            // reading it whole again would only make the fullnode load all of
+            // it once more, every tick. Such a gap goes to the archive.
+            let fetched = if observed_too_large {
+                Err(TransportError::TooLarge(format!(
+                    "checkpoint {seq} was over the decode limit of a whole fullnode read; it is \
+                     not read whole from the fullnode again"
+                )))
+            } else {
+                self.transport.get_full_checkpoint(seq).await
+            };
+            match fetched {
                 Ok(data) => match self.fold_checkpoint(seq, &data) {
                     Ok(()) => {
                         info!(seq, "late-materialized checkpoint folded — gap repaired");
                         self.pending_gaps.remove(&seq);
+                        self.forget_repaired_gap(seq);
                     }
                     Err(e) if expired => {
                         self.pending_gaps.remove(&seq);
@@ -742,8 +1566,10 @@ impl IkaCheckpointPusher {
                         warn!(
                             seq,
                             error = ?e,
-                            "gap checkpoint kept failing to fold until the retry deadline — dropping"
+                            "gap checkpoint kept failing to fold until the retry deadline — dropping \
+                             it from the gap retries and scheduling it for the archive backfill"
                         );
+                        self.give_up_on_checkpoint(seq, "fold_failed");
                     }
                     Err(e) => {
                         warn!(
@@ -751,10 +1577,22 @@ impl IkaCheckpointPusher {
                             error = %error_chain(&e),
                             "gap checkpoint fetched but failed to fold — will retry"
                         );
+                        self.record_failing_gap(seq, "first_fold_failure");
                     }
                 },
                 Err(fullnode_error) => {
+                    if matches!(fullnode_error, TransportError::TooLarge(_))
+                        && let Some(gap) = self.pending_gaps.get_mut(&seq)
+                    {
+                        gap.observed_too_large = true;
+                    }
+                    // The archive read has no size limit, so it is bounded by
+                    // the object-state cap instead (`verify_archive_checkpoint`).
+                    // A blob over the cap is not fetched again for the gap: a
+                    // checkpoint never changes. The deadline then records it,
+                    // and the backfill retries it at its own pace.
                     let archive_due = self.archive.is_some()
+                        && !archive_over_state_cap
                         && first_seen.elapsed() > ARCHIVE_FALLBACK_AFTER
                         && last_archive_attempt
                             .is_none_or(|at| at.elapsed() > ARCHIVE_RETRY_INTERVAL)
@@ -766,6 +1604,12 @@ impl IkaCheckpointPusher {
                             continue;
                         }
                     }
+                    // Served, but not decodable by this binary: recorded now
+                    // (the scan usually did already), unlike a gap the
+                    // fullnode has not served (yet).
+                    if matches!(fullnode_error, TransportError::Encoding(_)) {
+                        self.record_failing_gap(seq, "first_decode_failure");
+                    }
                     if expired {
                         self.pending_gaps.remove(&seq);
                         self.metrics.pusher_gap_dropped_total.inc();
@@ -773,8 +1617,11 @@ impl IkaCheckpointPusher {
                             seq,
                             error = ?fullnode_error,
                             archive_configured = self.archive.is_some(),
-                            "checkpoint never materialized within the gap retry deadline — dropping"
+                            "checkpoint never materialized within the gap retry deadline — dropping \
+                             it from the gap retries (recorded for the archive backfill when an \
+                             archive is configured)"
                         );
+                        self.give_up_on_checkpoint(seq, "never_materialized");
                     }
                 }
             }
@@ -814,11 +1661,29 @@ impl IkaCheckpointPusher {
         match fetched {
             Ok(data) => {
                 if let Err(e) = self.verify_archive_checkpoint(seq, &data) {
-                    warn!(
-                        seq,
-                        error = %e,
-                        "archive served a checkpoint that failed verification — refusing it"
-                    );
+                    if over_object_state_cap(&e) {
+                        // Deterministic for a checkpoint, so not fetched again
+                        // for this gap; the deadline records it.
+                        if let Some(gap) = self.pending_gaps.get_mut(&seq) {
+                            gap.archive_over_state_cap = true;
+                        }
+                        warn!(
+                            seq,
+                            error = %e,
+                            cap = self.max_checkpoint_object_states,
+                            "archive served a checkpoint with more object states than the cap — \
+                             its tree is not built; the gap is recorded as lost at its deadline"
+                        );
+                        return false;
+                    }
+                    match awaited_committee_epoch(&e) {
+                        Some(epoch) => self.log_committee_wait(seq, epoch),
+                        None => warn!(
+                            seq,
+                            error = %e,
+                            "archive served a checkpoint that failed verification — refusing it"
+                        ),
+                    }
                     return false;
                 }
                 match self.fold_checkpoint(seq, &data) {
@@ -829,16 +1694,23 @@ impl IkaCheckpointPusher {
                         );
                         self.metrics.pusher_gap_archive_repairs_total.inc();
                         self.pending_gaps.remove(&seq);
+                        // An earlier decode or fold failure may have recorded it.
+                        self.forget_repaired_gap(seq);
                         true
                     }
                     Err(e) => {
                         // Same transient-vs-deterministic ambiguity as the
                         // fullnode fold path; the caller's deadline bounds it.
+                        // The blob passed the archive verification above, so
+                        // the checkpoint exists and this binary cannot fold
+                        // it: recorded like a fullnode fold failure. A blob
+                        // that fails verification is not.
                         warn!(
                             seq,
                             error = %error_chain(&e),
                             "archive checkpoint fetched but failed to fold — will retry"
                         );
+                        self.record_failing_gap(seq, "first_archive_fold_failure");
                         false
                     }
                 }
@@ -866,18 +1738,33 @@ impl IkaCheckpointPusher {
             return;
         };
         let seqs: Vec<CheckpointSequenceNumber> = self.archive_backfill.keys().copied().collect();
+        // Every started fetch holds its slot until its result is taken below.
+        let mut in_flight = self
+            .archive_backfill
+            .values()
+            .filter(|state| state.in_flight.is_some())
+            .count();
         for seq in seqs {
             let Some(state) = self.archive_backfill.get_mut(&seq) else {
                 continue;
             };
             let finished = match state.in_flight.take() {
-                Some(fetch) if fetch.is_finished() => fetch,
+                Some(fetch) if fetch.is_finished() => {
+                    in_flight -= 1;
+                    fetch
+                }
                 Some(fetch) => {
                     state.in_flight = Some(fetch);
                     continue;
                 }
-                // Not due, or not scanned yet (see `with_archive_backfill`).
-                None if Instant::now() < state.next_attempt || seq > self.cursor => continue,
+                // Not due, or not scanned yet (see `with_archive_backfill`),
+                // or every fetch slot is taken.
+                None if Instant::now() < state.next_attempt
+                    || seq > self.cursor
+                    || in_flight >= MAX_CONCURRENT_BACKFILL_FETCHES =>
+                {
+                    continue;
+                }
                 None => {
                     // The scan may have folded it since it was scheduled.
                     if self.cache.snapshots_from_checkpoint(seq) > 0 {
@@ -891,6 +1778,7 @@ impl IkaCheckpointPusher {
                             )
                             .await
                         }));
+                        in_flight += 1;
                     }
                     continue;
                 }
@@ -927,6 +1815,7 @@ impl IkaCheckpointPusher {
                         .pusher_backfill_outcomes_total
                         .with_label_values(&["fetched"])
                         .inc();
+                    self.note_archive_served(seq);
                     self.fold_backfill_checkpoint(seq, &data).await
                 }
                 Err(failure) => Err(failure),
@@ -950,6 +1839,7 @@ impl IkaCheckpointPusher {
             pending = self.archive_backfill.len(),
             "archive backfill settled"
         );
+        self.settle_lost_checkpoint(seq, settled);
     }
 
     /// Verify a backfill checkpoint served by the archive and fold its Ika
@@ -984,8 +1874,14 @@ impl IkaCheckpointPusher {
                 },
             ));
         }
-        self.verify_archive_checkpoint(seq, data)
-            .map_err(|e| (BackfillFailure::Verification, error_chain(&e).to_string()))?;
+        self.verify_archive_checkpoint(seq, data).map_err(|e| {
+            let failure = if over_object_state_cap(&e) {
+                BackfillFailure::OverStateCap
+            } else {
+                BackfillFailure::Verification
+            };
+            (failure, error_chain(&e).to_string())
+        })?;
         self.metrics
             .pusher_backfill_outcomes_total
             .with_label_values(&["verified"])
@@ -1090,6 +1986,10 @@ impl IkaCheckpointPusher {
             .pusher_backfill_failures_total
             .with_label_values(&[failure.label()])
             .inc();
+        if failure == BackfillFailure::ArchiveNotFound && self.archive_not_found_expired(seq) {
+            self.abandon_lost_checkpoint(seq, detail);
+            return;
+        }
         let Some(state) = self.archive_backfill.get_mut(&seq) else {
             return;
         };
@@ -1106,6 +2006,18 @@ impl IkaCheckpointPusher {
                 error = detail,
                 "archive backfill: the archive served a checkpoint that failed verification — \
                  refusing to fold it"
+            );
+        } else if failure == BackfillFailure::OverStateCap {
+            error!(
+                seq,
+                failures,
+                ?retry_in,
+                cap = self.max_checkpoint_object_states,
+                error = detail,
+                "archive backfill: the checkpoint writes more object states than the cap, so its \
+                 tree is not built and it is not folded; objects it wrote are served at their \
+                 earlier cached versions until their next mutation — the record stays, and the \
+                 backfill retries"
             );
         } else {
             // Paced by the backoff (at most every ten minutes once it caps),
@@ -1247,7 +2159,7 @@ impl IkaCheckpointPusher {
 
         // Build the modified-objects tree once for the whole checkpoint;
         // each Ika-modified object's proof is then a cheap path lookup.
-        let artifacts = CheckpointArtifacts::from(data);
+        let artifacts = self.checkpoint_artifacts(data)?;
         let tree = ModifiedObjectTree::new(&artifacts)
             .map_err(|e| anyhow::anyhow!("ModifiedObjectTree: {e}"))?;
 
@@ -1310,14 +2222,20 @@ impl IkaCheckpointPusher {
         let objects_with_proofs = match verified {
             Ok(objects_with_proofs) => objects_with_proofs,
             Err(e) => {
-                error!(
-                    security_critical = true,
-                    seq = checkpoint_seq,
-                    epoch = summary.epoch(),
-                    error = %e,
-                    "refusing to fold a checkpoint that failed committee verification — \
-                     own fullnode served state that does not verify against the committee"
-                );
+                // A committee that is not installed yet is a wait, not a
+                // verification failure: nothing was checked, and the caller
+                // retries. Everything else is the security event.
+                match awaited_committee_epoch(&e) {
+                    Some(epoch) => self.log_committee_wait(checkpoint_seq, epoch),
+                    None => error!(
+                        security_critical = true,
+                        seq = checkpoint_seq,
+                        epoch = summary.epoch(),
+                        error = %e,
+                        "refusing to fold a checkpoint that failed committee verification — \
+                         own fullnode served state that does not verify against the committee"
+                    ),
+                }
                 return Err(e);
             }
         };
@@ -1330,6 +2248,39 @@ impl IkaCheckpointPusher {
             .observe(started.elapsed().as_secs_f64());
 
         Ok(Some((summary.clone(), objects_with_proofs)))
+    }
+
+    /// Log that the checkpoint at `seq` waits for the committee of its Sui
+    /// `epoch`: it cannot be verified, and so is not folded, until that
+    /// committee is installed (follower lag at a Sui epoch boundary, or a
+    /// restart near one), and it is retried. Not a verification failure —
+    /// nothing was checked — so not `security_critical`. Once per epoch (see
+    /// `committee_wait_logged`). A committee missing below the committee head
+    /// is a hole in the persisted chain rather than a wait, and warns.
+    fn log_committee_wait(&self, seq: CheckpointSequenceNumber, epoch: u64) {
+        let latch = epoch.saturating_add(1);
+        if self.committee_wait_logged.swap(latch, Ordering::Relaxed) == latch {
+            return;
+        }
+        let committee_head = self.committees.head_epoch();
+        if epoch > committee_head {
+            info!(
+                seq,
+                epoch,
+                committee_head,
+                "checkpoint waits for its Sui epoch's committee to be installed — not folded \
+                 yet, will retry (logged once per epoch)"
+            );
+        } else {
+            warn!(
+                seq,
+                epoch,
+                committee_head,
+                "no committee for the checkpoint's Sui epoch although the committee head is past \
+                 it: the persisted committee chain has a hole — not folded, will retry (logged \
+                 once per epoch)"
+            );
+        }
     }
 
     /// Verify a checkpoint against its committee BEFORE its objects are folded
@@ -1349,8 +2300,10 @@ impl IkaCheckpointPusher {
     ///      its attested reference separately ([`attested_output`]).
     ///
     /// A failure means the fullnode served state that does not verify against
-    /// the committee: the caller refuses to fold it (propagating the error, so
-    /// the cursor stays put and a transient missing-committee self-heals on the
+    /// the committee — except a committee that is not installed yet
+    /// ([`awaited_committee_epoch`]), where nothing could be checked: the
+    /// caller refuses to fold it either way (propagating the error, so the
+    /// cursor stays put and a transient missing-committee self-heals on the
     /// next poll) rather than caching unverified state.
     fn verify_before_fold(
         &self,
@@ -1360,9 +2313,7 @@ impl IkaCheckpointPusher {
     ) -> anyhow::Result<()> {
         self.committees
             .verify_summary(summary.clone())
-            .map_err(|e| {
-                anyhow::anyhow!("checkpoint summary failed committee verification: {e}")
-            })?;
+            .map_err(|e| anyhow::Error::new(SummaryRejected(e)))?;
         if folding_objects {
             let signed = summary.data().checkpoint_artifacts_digest().map_err(|e| {
                 anyhow::anyhow!("summary carries no checkpoint-artifacts digest: {e}")
@@ -1435,6 +2386,44 @@ fn attested_output<'a>(attested: ObjectRef, outputs: &[&'a Object]) -> anyhow::R
         })
 }
 
+/// A checkpoint summary `verify_before_fold` rejected, carried typed through
+/// `anyhow` so a caller can tell a committee that is not installed yet — a
+/// wait — from a summary that does not verify ([`awaited_committee_epoch`]).
+/// Displays exactly as the untyped error did.
+#[derive(Debug, thiserror::Error)]
+#[error("checkpoint summary failed committee verification: {0}")]
+struct SummaryRejected(SummaryVerifyError);
+
+/// The Sui epoch whose committee `error` is waiting for, when that is all it
+/// is: the summary could not be checked because the committee of its epoch is
+/// not in the committee store — a temporary state at every Sui epoch boundary
+/// while a gap is pending. `None` for every genuine verification failure: a
+/// bad signature, an artifacts-digest mismatch, or object contents that are
+/// not the attested ones.
+fn awaited_committee_epoch(error: &anyhow::Error) -> Option<u64> {
+    match error.downcast_ref::<SummaryRejected>() {
+        Some(SummaryRejected(SummaryVerifyError::MissingCommittee(epoch))) => Some(*epoch),
+        _ => None,
+    }
+}
+
+/// Whether `error`, from `verify_archive_checkpoint` or `build_entries`, is
+/// the refusal of a checkpoint with more object states than the worker's cap
+/// (`IkaCheckpointPusher::checkpoint_artifacts`), rather than a failed
+/// verification.
+fn over_object_state_cap(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<TransportError>()
+        .is_some_and(is_object_state_cap_error)
+}
+
+fn unix_seconds_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Delay before the next archive-backfill attempt after `failures`
 /// consecutive failures: doubling from `ARCHIVE_BACKFILL_RETRY_INITIAL`,
 /// capped at `ARCHIVE_BACKFILL_RETRY_MAX`.
@@ -1482,7 +2471,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use parking_lot::Mutex;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::io;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1552,6 +2541,10 @@ mod tests {
         in_flight: AtomicUsize,
         peak_in_flight: AtomicUsize,
         completed: Mutex<Vec<CheckpointSequenceNumber>>,
+        /// Checkpoints whose whole read fails as too large.
+        too_large: HashSet<CheckpointSequenceNumber>,
+        /// Checkpoints whose whole read fails as `Network`.
+        network_error: HashSet<CheckpointSequenceNumber>,
     }
 
     struct InFlightFetch<'a> {
@@ -1605,6 +2598,16 @@ mod tests {
                 )
                 .await;
                 control.completed.lock().push(seq);
+                if control.too_large.contains(&seq) {
+                    return Err(TransportError::TooLarge(format!(
+                        "checkpoint {seq} is over the decode limit"
+                    )));
+                }
+                if control.network_error.contains(&seq) {
+                    return Err(TransportError::Network(format!(
+                        "checkpoint {seq} read failed"
+                    )));
+                }
             }
             self.checkpoints
                 .get(&seq)
@@ -3117,6 +4120,8 @@ mod tests {
             PendingGap {
                 first_seen: Instant::now(),
                 last_archive_attempt: None,
+                observed_too_large: false,
+                archive_over_state_cap: false,
             },
         );
 
@@ -4097,6 +5102,1351 @@ mod tests {
         assert_eq!(backfill_outcome(&fx.metrics, "already_cached"), 1);
     }
 
+    // ---- lost checkpoints: recorded, backfilled, pinned, collected ----
+
+    /// The node's own fullnode at the fixture's cursor, serving exactly
+    /// `checkpoints` (every other seq pruned) and reporting `live` as current.
+    fn fullnode_at_cursor(
+        fx: &BackfillFixture,
+        checkpoints: HashMap<CheckpointSequenceNumber, CheckpointData>,
+        live: &[&Object],
+    ) -> Arc<dyn SuiTransport> {
+        fullnode_at(fx, BACKFILL_CURSOR, checkpoints, live)
+    }
+
+    /// [`fullnode_at_cursor`] with its head at `head`.
+    fn fullnode_at(
+        fx: &BackfillFixture,
+        head: CheckpointSequenceNumber,
+        checkpoints: HashMap<CheckpointSequenceNumber, CheckpointData>,
+        live: &[&Object],
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(MockTransport {
+            fetch_control: None,
+            latest_summary_pruned: false,
+            latest: plain_checkpoint(&fx.committee, &fx.keys, head).checkpoint_summary,
+            checkpoints,
+            eoe_seqs: HashMap::new(),
+            live_objects: live.iter().map(|o| (o.id(), (*o).clone())).collect(),
+        })
+    }
+
+    /// A pending gap at `seq`, first seen `age` ago.
+    fn gap_seen(pusher: &mut IkaCheckpointPusher, seq: CheckpointSequenceNumber, age: Duration) {
+        pusher.pending_gaps.insert(
+            seq,
+            PendingGap {
+                first_seen: Instant::now() - age,
+                last_archive_attempt: None,
+                observed_too_large: false,
+                archive_over_state_cap: false,
+            },
+        );
+    }
+
+    /// A pending gap at `seq`, already past the gap retry deadline: the next
+    /// tick's retry is its last.
+    fn expired_gap(pusher: &mut IkaCheckpointPusher, seq: CheckpointSequenceNumber) {
+        gap_seen(pusher, seq, Duration::from_secs(601));
+    }
+
+    fn bag_entry(pusher: &IkaCheckpointPusher, byte: u8, version: u64) -> Object {
+        ika_object(
+            ika_package_of(pusher),
+            ObjectID::from_single_byte(byte),
+            version,
+            Owner::ObjectOwner(ObjectID::from_single_byte(0xBA).into()),
+        )
+    }
+
+    /// The cache a restarted direct node builds: pinned, as the connector stack
+    /// pins it, from the operator list (empty here) and the recorded lost
+    /// checkpoints.
+    fn rebooted_cache(fx: &BackfillFixture) -> SharedVerifiedStateCache {
+        let recorded: Vec<CheckpointSequenceNumber> =
+            load_lost_checkpoints(&fx.perpetual).into_keys().collect();
+        durable_cache(fx, &recorded)
+    }
+
+    fn recorded(fx: &BackfillFixture) -> BTreeMap<CheckpointSequenceNumber, LostCheckpoint> {
+        fx.perpetual.load_sui_pusher_lost_checkpoints().unwrap()
+    }
+
+    /// The 342064089 shape, end to end: a gap neither the fullnode nor the
+    /// archive serves before the retry deadline is dropped — and recorded,
+    /// pinned and scheduled for the archive backfill instead of forgotten. A
+    /// restarted node (a later binary whose archive read succeeds) re-folds it
+    /// from the record alone, with no operator config, without moving the
+    /// cursor.
+    #[tokio::test]
+    async fn a_gap_dropped_at_the_deadline_is_refolded_from_the_archive_after_a_restart() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let checkpoint =
+            checkpoint_writing(&fx.committee, &fx.keys, 42, &[slice::from_ref(&entry)]);
+        pusher.transport = pruned_fullnode(&fx, &[&entry]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        expired_gap(&mut pusher, 42);
+
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::NEW)]),
+            "the dropped gap is persisted"
+        );
+        assert!(cache.is_checkpoint_pinned(42), "pinned before any fold");
+        assert!(pusher.archive_backfill.contains_key(&42));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+        assert!(cache.get(entry.id()).is_none());
+        let packages = pusher.ika_packages.clone();
+        drop(pusher);
+        drop(cache);
+
+        let cache = rebooted_cache(&fx);
+        let mut restarted = backfill_pusher(&fx, cache.clone()).await;
+        restarted.ika_packages = packages;
+        restarted.transport = pruned_fullnode(&fx, &[&entry]);
+        restarted.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(42u64, checkpoint)]),
+            ..Default::default()
+        }));
+        let mut restarted = restarted.with_archive_backfill(BTreeSet::new());
+        assert!(
+            restarted.archive_backfill.contains_key(&42),
+            "the record alone schedules the backfill"
+        );
+        tick_backfill(&mut restarted).await;
+
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(restarted.cursor, BACKFILL_CURSOR);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::Settled)]),
+            "kept after the fold, now settled"
+        );
+        assert!(cache.is_checkpoint_pinned(42));
+    }
+
+    /// A gap the fullnode serves but the node cannot fold (here: a blob that
+    /// fails committee verification) is dropped at the deadline, recorded and
+    /// handed to the archive backfill in the same process — which folds the
+    /// genuine checkpoint once the archive serves it.
+    #[tokio::test]
+    async fn a_gap_that_keeps_failing_to_fold_is_recorded_and_backfilled() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let (foreign_committee, foreign_keys) = Committee::new_simple_test_committee_of_size(7);
+        let unfoldable = checkpoint_writing(
+            &foreign_committee,
+            &foreign_keys,
+            42,
+            &[slice::from_ref(&entry)],
+        );
+        pusher.transport = fullnode_at_cursor(&fx, HashMap::from([(42, unfoldable)]), &[&entry]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(
+                42u64,
+                checkpoint_writing(&fx.committee, &fx.keys, 42, &[slice::from_ref(&entry)]),
+            )]),
+            ..Default::default()
+        }));
+        expired_gap(&mut pusher, 42);
+
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert!(cache.get(entry.id()).is_none(), "the bad blob never folds");
+
+        tick_backfill(&mut pusher).await;
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::Settled)])
+        );
+    }
+
+    /// The far-behind fast-forward gives up on every pending gap: each is
+    /// counted as dropped and recorded for the archive backfill. The span it
+    /// jumps over was never fetched and is not recorded.
+    #[tokio::test]
+    async fn a_far_behind_fast_forward_records_the_gaps_it_sacrifices() {
+        let fx = backfill_fixture();
+        let mut pusher = backfill_pusher(&fx, durable_cache(&fx, &[])).await;
+        pusher.transport = transport_reporting(
+            &fx.committee,
+            &fx.keys,
+            BACKFILL_CURSOR + 1_500,
+            HashMap::new(),
+        );
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        for seq in [50, 60] {
+            pusher.pending_gaps.insert(
+                seq,
+                PendingGap {
+                    first_seen: Instant::now(),
+                    last_archive_attempt: None,
+                    observed_too_large: false,
+                    archive_over_state_cap: false,
+                },
+            );
+        }
+
+        // Propose, then confirm, the fast-forward.
+        pusher.advance().await.unwrap();
+        assert_eq!(pusher.cursor, BACKFILL_CURSOR);
+        pusher.advance().await.unwrap();
+
+        assert_eq!(pusher.cursor, BACKFILL_CURSOR + 1_500);
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 2);
+        assert_eq!(
+            recorded(&fx).into_keys().collect::<Vec<_>>(),
+            vec![50, 60],
+            "only the sacrificed pending gaps are recorded"
+        );
+        assert!(pusher.pending_gaps.keys().all(|seq| *seq > 1_000));
+    }
+
+    /// A recorded checkpoint stays pinned across restarts after its fold, and
+    /// its record is collected only once no snapshot from it is left — never
+    /// on the fold alone (the next boot would unpin it and the sweep would
+    /// drop what was recovered), and never while it is still pending.
+    #[tokio::test]
+    async fn recorded_checkpoints_stay_pinned_across_restarts_until_superseded() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        pusher.transport = pruned_fullnode(&fx, &[&entry]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(
+                42u64,
+                checkpoint_writing(&fx.committee, &fx.keys, 42, &[slice::from_ref(&entry)]),
+            )]),
+            // The gap repair's own archive attempt fails, so the gap drops.
+            failures_left: AtomicUsize::new(1),
+            ..Default::default()
+        }));
+        // 42 folds from the archive; 43 the archive cannot serve, so it stays
+        // pending with no snapshot.
+        expired_gap(&mut pusher, 42);
+        expired_gap(&mut pusher, 43);
+        pusher.advance().await.unwrap();
+        tick_backfill(&mut pusher).await;
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        let records = recorded(&fx);
+        assert_eq!(records.get(&42), Some(&LostCheckpoint::Settled));
+        assert!(matches!(
+            records.get(&43),
+            Some(LostCheckpoint::Pending { .. })
+        ));
+        let packages = pusher.ika_packages.clone();
+        drop(pusher);
+        drop(cache);
+
+        // Restart. The rebooted cache is pinned from the records before its
+        // first absorb, which sweeps far past the window: the backfilled
+        // snapshot survives.
+        let cache = rebooted_cache(&fx);
+        let filler = Object::with_id_owner_version_for_testing(
+            ObjectID::from_single_byte(0xF1),
+            SequenceNumber::from(1u64),
+            Owner::AddressOwner(ObjectID::from_single_byte(0x01).into()),
+        );
+        let (summary, filler_entry) = signed_entry_at(&fx, 5_000, &filler);
+        cache.absorb_entries(&summary, &[filler_entry]);
+        assert!(
+            cache.get(entry.id()).is_some(),
+            "the recorded checkpoint is pinned across the restart"
+        );
+
+        let mut restarted = backfill_pusher(&fx, cache.clone()).await;
+        restarted.ika_packages = packages;
+        restarted.transport = pruned_fullnode(&fx, &[&entry]);
+        restarted.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        let mut restarted = restarted.with_archive_backfill(BTreeSet::new());
+        assert!(
+            !restarted.archive_backfill.contains_key(&42),
+            "cached: not fetched again"
+        );
+        assert!(restarted.archive_backfill.contains_key(&43));
+
+        // A collection pass keeps both: 42 still sources a snapshot, and 43
+        // has none only because it has not folded.
+        restarted.lost_checkpoints_collected_at = Instant::now() - LOST_CHECKPOINT_COLLECT_INTERVAL;
+        restarted.advance().await.unwrap();
+        assert_eq!(recorded(&fx).into_keys().collect::<Vec<_>>(), vec![42, 43]);
+
+        // A newer version of the object supersedes the backfilled snapshot:
+        // the next collection pass deletes the record and releases the pin.
+        let newer = bag_entry(&restarted, 0xE1, 8);
+        let (summary, newer_entry) = signed_entry_at(&fx, 5_001, &newer);
+        cache.absorb_entries(&summary, &[newer_entry]);
+        assert_eq!(cache.snapshots_from_checkpoint(42), 0);
+        restarted.lost_checkpoints_collected_at = Instant::now() - LOST_CHECKPOINT_COLLECT_INTERVAL;
+        restarted.advance().await.unwrap();
+        assert_eq!(recorded(&fx).into_keys().collect::<Vec<_>>(), vec![43]);
+        assert!(!cache.is_checkpoint_pinned(42));
+        assert!(cache.is_checkpoint_pinned(43));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+    }
+
+    /// A record that settled earlier but has no snapshot left at boot is
+    /// backfilled again rather than collected: the boot cannot tell a
+    /// superseded snapshot from one a binary without the pin evicted. Still
+    /// current, it folds again; superseded, it settles with nothing to fold and
+    /// is collected.
+    #[tokio::test]
+    async fn a_settled_record_with_no_snapshot_left_is_reverified_at_boot() {
+        let fx = backfill_fixture();
+        fx.perpetual
+            .put_sui_pusher_lost_checkpoint(42, LostCheckpoint::Settled)
+            .unwrap();
+        fx.perpetual
+            .put_sui_pusher_lost_checkpoint(43, LostCheckpoint::Settled)
+            .unwrap();
+        let cache = rebooted_cache(&fx);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let evicted = bag_entry(&pusher, 0xE1, 7);
+        let superseded = bag_entry(&pusher, 0xE2, 7);
+        pusher.transport = pruned_fullnode(&fx, &[&evicted, &bag_entry(&pusher, 0xE2, 9)]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([
+                (
+                    42u64,
+                    checkpoint_writing(&fx.committee, &fx.keys, 42, &[slice::from_ref(&evicted)]),
+                ),
+                (
+                    43u64,
+                    checkpoint_writing(
+                        &fx.committee,
+                        &fx.keys,
+                        43,
+                        &[slice::from_ref(&superseded)],
+                    ),
+                ),
+            ]),
+            ..Default::default()
+        }));
+        let mut pusher = pusher.with_archive_backfill(BTreeSet::new());
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::NEW), (43, LostCheckpoint::NEW)]),
+            "back to pending until the backfill settles"
+        );
+        tick_backfill(&mut pusher).await;
+
+        assert_eq!(cache.get(evicted.id()).unwrap().source_checkpoint_seq, 42);
+        assert!(cache.get(superseded.id()).is_none());
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::Settled)])
+        );
+        assert!(!cache.is_checkpoint_pinned(43));
+    }
+
+    /// The record is bounded: past `MAX_LOST_CHECKPOINTS` a lost checkpoint is
+    /// not recorded, persisted, pinned or scheduled — it counts in the
+    /// overflow metric (and warns once per stretch). Room frees as records are
+    /// collected.
+    #[tokio::test]
+    async fn the_lost_checkpoint_record_is_capped() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        // A full record (in memory: the cap counts the records this process
+        // holds).
+        for seq in 1_000_000..1_000_000 + MAX_LOST_CHECKPOINTS as u64 {
+            pusher.lost_checkpoints.insert(seq, LostCheckpoint::Settled);
+        }
+
+        expired_gap(&mut pusher, 42);
+        expired_gap(&mut pusher, 43);
+        pusher.advance().await.unwrap();
+
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 2);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 2);
+        assert!(
+            recorded(&fx).is_empty(),
+            "nothing past the cap is persisted"
+        );
+        assert!(!pusher.lost_checkpoints.contains_key(&42));
+        assert!(!pusher.archive_backfill.contains_key(&42));
+        assert!(!cache.is_checkpoint_pinned(42));
+
+        pusher.forget_lost_checkpoint(1_000_000);
+        expired_gap(&mut pusher, 44);
+        pusher.advance().await.unwrap();
+        assert_eq!(recorded(&fx).into_keys().collect::<Vec<_>>(), vec![44]);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 2);
+        assert_eq!(
+            fx.metrics.pusher_lost_checkpoints.get(),
+            MAX_LOST_CHECKPOINTS as i64
+        );
+    }
+
+    /// A recorded checkpoint the archive answers NotFound for is retried — the
+    /// first NotFound starts a persisted clock — and abandoned once the clock
+    /// passes `ARCHIVE_NOT_FOUND_GIVE_UP_AFTER`: loudly (the `abandoned`
+    /// outcome), with its record deleted and its pin released. An operator
+    /// entry never gives up.
+    #[tokio::test]
+    async fn a_recorded_checkpoint_the_archive_no_longer_holds_is_abandoned() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[44]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        // 44 is an operator entry, also recorded, with a long-expired clock.
+        let expired_clock = LostCheckpoint::Pending {
+            archive_not_found_since: Some(
+                unix_seconds_now() - ARCHIVE_NOT_FOUND_GIVE_UP_AFTER.as_secs() - 60,
+            ),
+        };
+        fx.perpetual
+            .put_sui_pusher_lost_checkpoint(44, expired_clock)
+            .unwrap();
+        pusher.lost_checkpoints.insert(44, expired_clock);
+        let mut pusher = pusher.with_archive_backfill(BTreeSet::from([44]));
+        expired_gap(&mut pusher, 42);
+        pusher.advance().await.unwrap();
+        assert!(pusher.archive_backfill.contains_key(&42));
+
+        tick_backfill(&mut pusher).await;
+        assert_eq!(backfill_failures(&fx.metrics, "archive_not_found"), 2);
+        let Some(LostCheckpoint::Pending {
+            archive_not_found_since: Some(since),
+        }) = recorded(&fx).get(&42).copied()
+        else {
+            panic!("the first NotFound starts the persisted give-up clock");
+        };
+        assert!(pusher.archive_backfill.contains_key(&42), "still retried");
+
+        // The clock runs out; the next NotFound abandons it.
+        let expired = LostCheckpoint::Pending {
+            archive_not_found_since: Some(since - ARCHIVE_NOT_FOUND_GIVE_UP_AFTER.as_secs()),
+        };
+        pusher.lost_checkpoints.insert(42, expired);
+        for seq in [42, 44] {
+            pusher.archive_backfill.get_mut(&seq).unwrap().next_attempt = Instant::now();
+        }
+        tick_backfill(&mut pusher).await;
+
+        assert!(!pusher.archive_backfill.contains_key(&42));
+        assert!(!recorded(&fx).contains_key(&42));
+        assert!(!cache.is_checkpoint_pinned(42));
+        assert_eq!(backfill_outcome(&fx.metrics, "abandoned"), 1);
+        assert!(
+            pusher.archive_backfill.contains_key(&44),
+            "an operator entry never gives up"
+        );
+        assert!(cache.is_checkpoint_pinned(44));
+    }
+
+    /// A burst of due backfill checkpoints is fetched at most
+    /// `MAX_CONCURRENT_BACKFILL_FETCHES` at a time; the rest wait for a slot.
+    #[tokio::test]
+    async fn backfill_fetches_are_bounded_in_flight() {
+        let fx = backfill_fixture();
+        let mut pusher = backfill_pusher(&fx, durable_cache(&fx, &[])).await;
+        let archive = Arc::new(MockCheckpointArchive::default());
+        pusher.archive = Some(archive.clone());
+        let seqs: BTreeSet<CheckpointSequenceNumber> = (1..=10).collect();
+        let mut pusher = pusher.with_archive_backfill(seqs);
+        let in_flight = |pusher: &IkaCheckpointPusher| {
+            pusher
+                .archive_backfill
+                .values()
+                .filter(|state| state.in_flight.is_some())
+                .count()
+        };
+
+        pusher.advance().await.unwrap();
+        assert_eq!(in_flight(&pusher), MAX_CONCURRENT_BACKFILL_FETCHES);
+        // Each attempt fails (NotFound) and backs off, so every seq is fetched
+        // once while the slots roll through all ten.
+        for _ in 0..10 {
+            if archive.fetches.load(Ordering::Relaxed) == 10 {
+                break;
+            }
+            tick_backfill(&mut pusher).await;
+            assert!(in_flight(&pusher) <= MAX_CONCURRENT_BACKFILL_FETCHES);
+        }
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            backfill_failures(&fx.metrics, "archive_not_found"),
+            10 - in_flight(&pusher) as u64
+        );
+    }
+
+    // ---- lost checkpoints: recorded on a gap's first fold failure ----
+
+    /// `entry`'s checkpoint at `seq`, signed by a committee the node does not
+    /// know: served by the fullnode, it fails to fold on every attempt.
+    fn unfoldable_checkpoint(seq: CheckpointSequenceNumber, entry: &Object) -> CheckpointData {
+        let (committee, keys) = Committee::new_simple_test_committee_of_size(7);
+        checkpoint_writing(&committee, &keys, seq, &[slice::from_ref(entry)])
+    }
+
+    /// The genuine checkpoint at `seq` writing `entry`.
+    fn genuine_checkpoint(
+        fx: &BackfillFixture,
+        seq: CheckpointSequenceNumber,
+        entry: &Object,
+    ) -> CheckpointData {
+        checkpoint_writing(&fx.committee, &fx.keys, seq, &[slice::from_ref(entry)])
+    }
+
+    /// A fold failure cut short by a restart: the scan passes a checkpoint
+    /// whose contents are not served yet (a pending gap, the cursor persisted
+    /// past it), the fullnode then serves it but this node cannot fold it, and
+    /// the node restarts before the gap's deadline. The first fold failure
+    /// records and pins it — without scheduling it, the live retry still owns
+    /// it — so the restart, which loses the in-memory gap, backfills it from
+    /// the record alone.
+    #[tokio::test]
+    async fn a_gap_that_fails_to_fold_is_backfilled_after_a_restart_before_its_deadline() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let seq = BACKFILL_CURSOR + 1;
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(seq, genuine_checkpoint(&fx, seq, &entry))]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        pusher.transport = fullnode_at(&fx, seq, HashMap::new(), &[&entry]);
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.contains_key(&seq));
+        assert_eq!(
+            fx.perpetual.get_sui_pusher_last_seq().unwrap(),
+            Some(seq),
+            "the cursor is persisted past the pending gap"
+        );
+        assert!(recorded(&fx).is_empty(), "an unserved gap is not recorded");
+
+        pusher.transport = fullnode_at(
+            &fx,
+            seq,
+            HashMap::from([(seq, unfoldable_checkpoint(seq, &entry))]),
+            &[&entry],
+        );
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.contains_key(&seq), "still retried live");
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(seq, LostCheckpoint::NEW)]),
+            "recorded on the first fold failure"
+        );
+        assert!(cache.is_checkpoint_pinned(seq));
+        assert!(
+            pusher.archive_backfill.is_empty(),
+            "not scheduled: the live retry is the only path for the seq"
+        );
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 0);
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 0);
+        let packages = pusher.ika_packages.clone();
+        drop(pusher);
+        drop(cache);
+
+        // Restart inside the retry window.
+        let cache = rebooted_cache(&fx);
+        assert!(cache.is_checkpoint_pinned(seq), "pinned at boot");
+        let mut restarted = backfill_pusher(&fx, cache.clone()).await;
+        assert_eq!(restarted.cursor, seq, "the scan never revisits the gap");
+        assert!(restarted.pending_gaps.is_empty(), "the gap itself is gone");
+        restarted.ika_packages = packages;
+        restarted.transport = fullnode_at(&fx, seq, HashMap::new(), &[&entry]);
+        restarted.archive = Some(archive.clone());
+        let mut restarted = restarted.with_archive_backfill(BTreeSet::new());
+        assert!(
+            restarted.archive_backfill.contains_key(&seq),
+            "the record alone schedules the backfill"
+        );
+        tick_backfill(&mut restarted).await;
+
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, seq);
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(restarted.cursor, seq);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(seq, LostCheckpoint::Settled)])
+        );
+        assert!(cache.is_checkpoint_pinned(seq));
+    }
+
+    /// The transient every Sui epoch boundary produces: a gap in the next
+    /// epoch fails to fold with MissingCommittee until that epoch's committee
+    /// installs, then folds on a later live retry. Repaired as before records
+    /// existed, it leaves nothing behind: the early record is deleted, the pin
+    /// released, and no backfill was ever scheduled.
+    #[tokio::test]
+    async fn a_gap_recorded_on_a_fold_failure_is_forgotten_when_the_live_retry_folds_it() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        // Sui epoch 1, signed by its committee (epoch 0's members).
+        let next_committee =
+            Committee::new(1, fx.committee.voting_rights.iter().cloned().collect());
+        let checkpoint =
+            checkpoint_writing(&next_committee, &fx.keys, 42, &[slice::from_ref(&entry)]);
+        pusher.transport = fullnode_at_cursor(&fx, HashMap::from([(42, checkpoint)]), &[&entry]);
+        let archive = Arc::new(MockCheckpointArchive::default());
+        pusher.archive = Some(archive.clone());
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+
+        let (logs, _guard) = CapturedLogs::start();
+        pusher.advance().await.unwrap();
+        assert!(
+            logs.text().contains("no Sui committee for epoch 1"),
+            "the fold fails for the missing committee: {}",
+            logs.text()
+        );
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert!(cache.is_checkpoint_pinned(42));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+
+        // Epoch 1's committee installs; the next retry folds the gap.
+        fx.committees
+            .install_next_from_checkpoint(&end_of_epoch_checkpoint(&fx.committee, &fx.keys, 41))
+            .unwrap();
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert!(recorded(&fx).is_empty(), "the early record is deleted");
+        assert!(!cache.is_checkpoint_pinned(42), "and its pin released");
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 0);
+        assert!(pusher.archive_backfill.is_empty());
+        assert_eq!(fx.metrics.pusher_backfill_pending.get(), 0);
+        assert_eq!(
+            archive.fetches.load(Ordering::Relaxed),
+            0,
+            "no backfill ever ran"
+        );
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 0);
+    }
+
+    /// A gap that fails to fold and is then pruned by the fullnode is repaired
+    /// from the archive by the gap retry — and that repair, too, deletes the
+    /// record its fold failure wrote.
+    #[tokio::test]
+    async fn a_gap_recorded_on_a_fold_failure_is_forgotten_when_the_archive_repairs_it() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([(42, unfoldable_checkpoint(42, &entry))]),
+            &[&entry],
+        );
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(42u64, genuine_checkpoint(&fx, 42, &entry))]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        // Past the fullnode-only grace, so the archive is consulted as soon as
+        // the fullnode stops serving the gap.
+        gap_seen(&mut pusher, 42, Duration::from_secs(6));
+
+        pusher.advance().await.unwrap();
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 0);
+
+        pusher.transport = pruned_fullnode(&fx, &[&entry]);
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(fx.metrics.pusher_gap_archive_repairs_total.get(), 1);
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert!(recorded(&fx).is_empty(), "the early record is deleted");
+        assert!(!cache.is_checkpoint_pinned(42));
+        assert!(pusher.archive_backfill.is_empty());
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 0);
+    }
+
+    /// A gap that keeps failing to fold is recorded on its first failure but
+    /// scheduled for the archive backfill only when it is dropped at its
+    /// deadline — exactly once, although the record already exists.
+    #[tokio::test]
+    async fn a_gap_that_fails_to_fold_until_its_deadline_is_scheduled_once() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([(42, unfoldable_checkpoint(42, &entry))]),
+            &[&entry],
+        );
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(42u64, genuine_checkpoint(&fx, 42, &entry))]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+
+        for _ in 0..3 {
+            pusher.advance().await.unwrap();
+        }
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert!(pusher.archive_backfill.is_empty());
+        assert_eq!(fx.metrics.pusher_backfill_pending.get(), 0);
+
+        pusher.pending_gaps.get_mut(&42).unwrap().first_seen =
+            Instant::now() - Duration::from_secs(601);
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert!(
+            pusher.archive_backfill.contains_key(&42),
+            "the deadline schedules the recorded gap"
+        );
+        assert_eq!(fx.metrics.pusher_backfill_pending.get(), 1);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 0);
+
+        tick_backfill(&mut pusher).await;
+        assert_eq!(
+            archive.fetches.load(Ordering::Relaxed),
+            1,
+            "one backfill, one archive fetch"
+        );
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(42, LostCheckpoint::Settled)])
+        );
+        assert!(pusher.archive_backfill.is_empty());
+    }
+
+    /// An operator-listed seq keeps its pin when the record its fold failure
+    /// wrote is deleted on the repair: the config pins it, not the record.
+    /// (The operator entry's backfill has settled — the cache already holds a
+    /// snapshot from it — so its fold failure as a live gap records it like
+    /// any other.)
+    #[tokio::test]
+    async fn an_operator_listed_gap_repaired_after_a_fold_failure_stays_pinned() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[42]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let (summary, cached) = signed_entry_at(&fx, 42, &bag_entry(&pusher, 0xE2, 7));
+        cache.absorb_entries(&summary, &[cached]);
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([(42, unfoldable_checkpoint(42, &entry))]),
+            &[&entry],
+        );
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        let mut pusher = pusher.with_archive_backfill(BTreeSet::from([42]));
+        assert!(
+            pusher.archive_backfill.is_empty(),
+            "the operator entry settled"
+        );
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+
+        pusher.advance().await.unwrap();
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([(42, genuine_checkpoint(&fx, 42, &entry))]),
+            &[&entry],
+        );
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert!(recorded(&fx).is_empty(), "the early record is deleted");
+        assert!(
+            cache.is_checkpoint_pinned(42),
+            "the operator's list still pins the seq"
+        );
+    }
+
+    /// At the record cap a fold failure records nothing and counts nothing —
+    /// the gap is not lost yet — and the give-up at its deadline counts the
+    /// overflow once, as for any loss past the cap.
+    #[tokio::test]
+    async fn at_the_cap_a_fold_failure_counts_no_overflow_before_the_deadline() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([(42, unfoldable_checkpoint(42, &entry))]),
+            &[&entry],
+        );
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        for seq in 1_000_000..1_000_000 + MAX_LOST_CHECKPOINTS as u64 {
+            pusher.lost_checkpoints.insert(seq, LostCheckpoint::Settled);
+        }
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+
+        for _ in 0..2 {
+            pusher.advance().await.unwrap();
+        }
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 0);
+        assert!(!pusher.lost_checkpoints.contains_key(&42));
+        assert!(!cache.is_checkpoint_pinned(42));
+
+        pusher.pending_gaps.get_mut(&42).unwrap().first_seen =
+            Instant::now() - Duration::from_secs(601);
+        pusher.advance().await.unwrap();
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 1);
+        assert!(recorded(&fx).is_empty());
+        assert!(!pusher.archive_backfill.contains_key(&42));
+    }
+
+    // ---- lost checkpoints: recorded on a gap's first decode failure ----
+
+    /// `inner`, except that fetching any of `seqs` fails with `error(seq)`:
+    /// with [`undecodable`], a fullnode serving checkpoints this binary cannot
+    /// decode, as `get_full_checkpoint` reports a conversion failure.
+    struct FailingFullnode {
+        inner: Arc<dyn SuiTransport>,
+        seqs: BTreeSet<CheckpointSequenceNumber>,
+        error: fn(CheckpointSequenceNumber) -> TransportError,
+        probe: WatermarkProbe,
+        /// Checkpoints whose fetch never answers, as on a hung fullnode —
+        /// until `release` is notified, when there is one.
+        hang: BTreeSet<CheckpointSequenceNumber>,
+        release: Option<Arc<tokio::sync::Notify>>,
+        /// When set, what the watermark probe answers instead of `inner`.
+        height: Option<Arc<AtomicU64>>,
+    }
+
+    /// How a [`FailingFullnode`] answers the watermark probe.
+    #[derive(Clone, Copy)]
+    enum WatermarkProbe {
+        /// As `inner` does.
+        Answers,
+        /// Fails at once, as an unreachable fullnode does.
+        Fails,
+        /// Never answers, as a hung fullnode does.
+        Hangs,
+    }
+
+    fn failing_fullnode(
+        inner: Arc<dyn SuiTransport>,
+        seqs: &[CheckpointSequenceNumber],
+        error: fn(CheckpointSequenceNumber) -> TransportError,
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(FailingFullnode {
+            inner,
+            seqs: seqs.iter().copied().collect(),
+            error,
+            probe: WatermarkProbe::Answers,
+            hang: BTreeSet::new(),
+            release: None,
+            height: None,
+        })
+    }
+
+    /// `inner`, except that the watermark probe answers as `probe` says.
+    fn fullnode_probed(
+        inner: Arc<dyn SuiTransport>,
+        probe: WatermarkProbe,
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(FailingFullnode {
+            inner,
+            seqs: BTreeSet::new(),
+            error: timed_out,
+            probe,
+            hang: BTreeSet::new(),
+            release: None,
+            height: None,
+        })
+    }
+
+    /// `inner`, except that fetching any of `seqs` never answers.
+    fn fullnode_hanging_on(
+        inner: Arc<dyn SuiTransport>,
+        seqs: &[CheckpointSequenceNumber],
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(FailingFullnode {
+            inner,
+            seqs: BTreeSet::new(),
+            error: timed_out,
+            probe: WatermarkProbe::Answers,
+            hang: seqs.iter().copied().collect(),
+            release: None,
+            height: None,
+        })
+    }
+
+    /// `inner`, with its watermark probe answering `height`, and fetching any
+    /// of `seqs` waiting until `release` is notified.
+    fn fullnode_held_on(
+        inner: Arc<dyn SuiTransport>,
+        seqs: &[CheckpointSequenceNumber],
+        release: Arc<tokio::sync::Notify>,
+        height: Arc<AtomicU64>,
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(FailingFullnode {
+            inner,
+            seqs: BTreeSet::new(),
+            error: timed_out,
+            probe: WatermarkProbe::Answers,
+            hang: seqs.iter().copied().collect(),
+            release: Some(release),
+            height: Some(height),
+        })
+    }
+
+    /// What the gRPC transport returns for a checkpoint holding a
+    /// `TransactionExpiration` variant this binary does not know.
+    fn undecodable(seq: CheckpointSequenceNumber) -> TransportError {
+        TransportError::Encoding(format!(
+            "decode full checkpoint {seq}: invalid transaction.bcs: unknown variant index 3"
+        ))
+    }
+
+    /// What the gRPC transport returns for a fetch that ran out of time.
+    fn timed_out(seq: CheckpointSequenceNumber) -> TransportError {
+        TransportError::Network(format!(
+            "status: DeadlineExceeded, message: \"checkpoint {seq}\""
+        ))
+    }
+
+    #[async_trait]
+    impl SuiTransport for FailingFullnode {
+        async fn get_latest_checkpoint(
+            &self,
+        ) -> Result<CertifiedCheckpointSummary, TransportError> {
+            self.inner.get_latest_checkpoint().await
+        }
+        async fn get_latest_checkpoint_sequence(
+            &self,
+        ) -> Result<CheckpointSequenceNumber, TransportError> {
+            match self.probe {
+                WatermarkProbe::Answers => match &self.height {
+                    Some(height) => Ok(height.load(Ordering::SeqCst)),
+                    None => self.inner.get_latest_checkpoint_sequence().await,
+                },
+                WatermarkProbe::Fails => Err(TransportError::Network(
+                    "status: Unavailable, message: \"connection refused\"".to_owned(),
+                )),
+                WatermarkProbe::Hangs => std::future::pending().await,
+            }
+        }
+        async fn get_full_checkpoint(
+            &self,
+            seq: CheckpointSequenceNumber,
+        ) -> Result<CheckpointData, TransportError> {
+            if self.hang.contains(&seq) {
+                match &self.release {
+                    Some(release) => release.notified().await,
+                    None => return std::future::pending().await,
+                }
+            }
+            if self.seqs.contains(&seq) {
+                return Err((self.error)(seq));
+            }
+            self.inner.get_full_checkpoint(seq).await
+        }
+        async fn get_chain_identifier(&self) -> Result<String, TransportError> {
+            self.inner.get_chain_identifier().await
+        }
+        async fn get_current_epoch(&self) -> Result<u64, TransportError> {
+            self.inner.get_current_epoch().await
+        }
+        async fn get_committee(&self, epoch: Option<u64>) -> Result<Committee, TransportError> {
+            self.inner.get_committee(epoch).await
+        }
+        async fn get_checkpoint_summary_by_digest(
+            &self,
+            digest: CheckpointDigest,
+        ) -> Result<CertifiedCheckpointSummary, TransportError> {
+            self.inner.get_checkpoint_summary_by_digest(digest).await
+        }
+        async fn last_checkpoint_of_epoch(
+            &self,
+            epoch: u64,
+        ) -> Result<CheckpointSequenceNumber, TransportError> {
+            self.inner.last_checkpoint_of_epoch(epoch).await
+        }
+        async fn get_object(&self, id: ObjectID) -> Result<Object, TransportError> {
+            self.inner.get_object(id).await
+        }
+        async fn get_object_with_version(
+            &self,
+            id: ObjectID,
+            version: SequenceNumber,
+        ) -> Result<Object, TransportError> {
+            self.inner.get_object_with_version(id, version).await
+        }
+        async fn batch_get_objects(&self, ids: &[ObjectID]) -> Result<Vec<Object>, TransportError> {
+            self.inner.batch_get_objects(ids).await
+        }
+        async fn list_dynamic_fields(
+            &self,
+            parent: ObjectID,
+            page_size: Option<u32>,
+            page_token: Option<Vec<u8>>,
+        ) -> Result<DynamicFieldPage, TransportError> {
+            self.inner
+                .list_dynamic_fields(parent, page_size, page_token)
+                .await
+        }
+        async fn get_transaction(
+            &self,
+            tx: TransactionDigest,
+        ) -> Result<ExecutedTransaction, TransportError> {
+            self.inner.get_transaction(tx).await
+        }
+    }
+
+    /// The 342064089 shape cut short by a restart: the fullnode serves the
+    /// checkpoint but this binary cannot decode it, so its fetch fails with
+    /// `TransportError::Encoding` and it never reaches the fold. The scan
+    /// records and pins it the moment the fetch fails — without scheduling it —
+    /// and a restart before the deadline, which loses the in-memory gap behind
+    /// the persisted cursor, backfills it from the record alone (here the
+    /// archive's copy is one the restarted binary can fold).
+    #[tokio::test]
+    async fn an_undecodable_gap_is_backfilled_after_a_restart_before_its_deadline() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let seq = BACKFILL_CURSOR + 1;
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(seq, genuine_checkpoint(&fx, seq, &entry))]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        pusher.transport = failing_fullnode(
+            fullnode_at(&fx, seq, HashMap::new(), &[&entry]),
+            &[seq],
+            undecodable,
+        );
+
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.contains_key(&seq));
+        assert_eq!(fx.perpetual.get_sui_pusher_last_seq().unwrap(), Some(seq));
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(seq, LostCheckpoint::NEW)]),
+            "recorded at the scan's first, undecodable, fetch"
+        );
+        assert!(cache.is_checkpoint_pinned(seq));
+        assert!(pusher.archive_backfill.is_empty(), "not scheduled");
+        pusher.advance().await.unwrap();
+        assert_eq!(recorded(&fx), BTreeMap::from([(seq, LostCheckpoint::NEW)]));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 0);
+        let packages = pusher.ika_packages.clone();
+        drop(pusher);
+        drop(cache);
+
+        let cache = rebooted_cache(&fx);
+        let mut restarted = backfill_pusher(&fx, cache.clone()).await;
+        assert_eq!(restarted.cursor, seq);
+        assert!(restarted.pending_gaps.is_empty());
+        restarted.ika_packages = packages;
+        restarted.transport = fullnode_at(&fx, seq, HashMap::new(), &[&entry]);
+        restarted.archive = Some(archive.clone());
+        let mut restarted = restarted.with_archive_backfill(BTreeSet::new());
+        assert!(restarted.archive_backfill.contains_key(&seq));
+        tick_backfill(&mut restarted).await;
+
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, seq);
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(seq, LostCheckpoint::Settled)])
+        );
+        assert!(cache.is_checkpoint_pinned(seq));
+    }
+
+    /// The scan and the retries both fail to decode the same checkpoint: one
+    /// record is written, once — the scan's — and nothing more on the retries.
+    #[tokio::test]
+    async fn an_undecodable_checkpoint_is_recorded_once_across_the_scan_and_its_retries() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let seq = BACKFILL_CURSOR + 1;
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        pusher.transport = failing_fullnode(
+            fullnode_at(&fx, seq, HashMap::new(), &[]),
+            &[seq],
+            undecodable,
+        );
+
+        let (logs, _guard) = CapturedLogs::start();
+        for _ in 0..3 {
+            pusher.advance().await.unwrap();
+        }
+        let text = logs.text();
+        let writes: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("recorded the checkpoint as lost"))
+            .collect();
+        assert_eq!(writes.len(), 1, "one record write: {text}");
+        assert!(writes[0].contains("first_decode_failure"), "{}", writes[0]);
+        assert_eq!(recorded(&fx), BTreeMap::from([(seq, LostCheckpoint::NEW)]));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 1);
+    }
+
+    /// A decode failure that a later fetch no longer has — the gap folds on a
+    /// live retry — leaves nothing behind, and the archive is never consulted.
+    #[tokio::test]
+    async fn an_undecodable_gap_is_forgotten_when_a_later_fetch_folds_it() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let served = || {
+            fullnode_at_cursor(
+                &fx,
+                HashMap::from([(42, genuine_checkpoint(&fx, 42, &entry))]),
+                &[&entry],
+            )
+        };
+        let archive = Arc::new(MockCheckpointArchive::default());
+        pusher.archive = Some(archive.clone());
+        pusher.transport = failing_fullnode(served(), &[42], undecodable);
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+
+        pusher.advance().await.unwrap();
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert!(cache.is_checkpoint_pinned(42));
+
+        pusher.transport = served();
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(cache.get(entry.id()).unwrap().source_checkpoint_seq, 42);
+        assert!(recorded(&fx).is_empty(), "the early record is deleted");
+        assert!(!cache.is_checkpoint_pinned(42));
+        assert!(pusher.archive_backfill.is_empty());
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 0);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 0);
+    }
+
+    /// A fetch that fails for any other reason — a pruned checkpoint
+    /// (NotFound) or a timeout — says nothing about whether this binary can
+    /// read the checkpoint: no early record, in the scan or in the retries, so
+    /// a slow or pruning fullnode writes none.
+    #[tokio::test]
+    async fn a_fetch_that_fails_without_a_decode_error_records_nothing_early() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let head = BACKFILL_CURSOR + 1;
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        // 42 is pruned (NotFound); 43 and the scanned head time out.
+        pusher.transport = failing_fullnode(
+            fullnode_at(&fx, head, HashMap::new(), &[]),
+            &[43, head],
+            timed_out,
+        );
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+        gap_seen(&mut pusher, 43, Duration::from_secs(6));
+
+        for _ in 0..3 {
+            pusher.advance().await.unwrap();
+        }
+
+        assert_eq!(
+            pusher.pending_gaps.keys().copied().collect::<Vec<_>>(),
+            vec![42, 43, head]
+        );
+        assert!(recorded(&fx).is_empty());
+        assert!(pusher.lost_checkpoints.is_empty());
+        assert_eq!(fx.metrics.pusher_lost_checkpoints.get(), 0);
+        for seq in [42, 43, head] {
+            assert!(!cache.is_checkpoint_pinned(seq));
+        }
+    }
+
+    /// The archive serves a gap the fullnode pruned, the blob passes the
+    /// archive verification, and the fold still fails (here: one object's
+    /// contents are not the attested ones): the checkpoint exists and this
+    /// binary cannot fold it, so the first such failure records and pins it,
+    /// without scheduling it.
+    #[tokio::test]
+    async fn a_verified_archive_blob_that_fails_to_fold_is_recorded() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let package = ika_package_of(&pusher);
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let blob = with_contents_altered(genuine_checkpoint(&fx, 42, &entry), package, entry.id());
+        pusher
+            .verify_archive_checkpoint(42, &blob)
+            .expect("the blob passes the archive verification");
+        pusher.transport = pruned_fullnode(&fx, &[&entry]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(42u64, blob)]),
+            ..Default::default()
+        }));
+        gap_seen(&mut pusher, 42, Duration::from_secs(6));
+
+        pusher.advance().await.unwrap();
+
+        assert!(pusher.pending_gaps.contains_key(&42), "still retried");
+        assert_eq!(fx.metrics.pusher_gap_archive_repairs_total.get(), 0);
+        assert_eq!(recorded(&fx), BTreeMap::from([(42, LostCheckpoint::NEW)]));
+        assert!(cache.is_checkpoint_pinned(42));
+        assert!(pusher.archive_backfill.is_empty());
+    }
+
+    /// An archive blob that fails the archive verification — not signed by the
+    /// committee, or a genuine checkpoint of another seq — is refused and says
+    /// nothing about this checkpoint: no record.
+    #[tokio::test]
+    async fn an_archive_blob_that_fails_verification_records_nothing() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        pusher.transport = pruned_fullnode(&fx, &[&entry]);
+        pusher.archive = Some(Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([
+                (42u64, unfoldable_checkpoint(42, &entry)),
+                (43u64, genuine_checkpoint(&fx, 999, &entry)),
+            ]),
+            ..Default::default()
+        }));
+        gap_seen(&mut pusher, 42, Duration::from_secs(6));
+        gap_seen(&mut pusher, 43, Duration::from_secs(6));
+
+        pusher.advance().await.unwrap();
+
+        assert_eq!(
+            pusher.pending_gaps.keys().copied().collect::<Vec<_>>(),
+            vec![42, 43]
+        );
+        assert_eq!(fx.metrics.pusher_gap_archive_repairs_total.get(), 0);
+        assert!(recorded(&fx).is_empty());
+        assert!(!cache.is_checkpoint_pinned(42));
+        assert!(!cache.is_checkpoint_pinned(43));
+    }
+
+    /// At the record cap an undecodable checkpoint is skipped quietly by the
+    /// scan and the retries alike — the gap is not lost yet — and counts one
+    /// overflow, at its deadline.
+    #[tokio::test]
+    async fn at_the_cap_an_undecodable_gap_counts_one_overflow_at_its_deadline() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let seq = BACKFILL_CURSOR + 1;
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        pusher.transport = failing_fullnode(
+            fullnode_at(&fx, seq, HashMap::new(), &[]),
+            &[seq],
+            undecodable,
+        );
+        for filler in 1_000_000..1_000_000 + MAX_LOST_CHECKPOINTS as u64 {
+            pusher
+                .lost_checkpoints
+                .insert(filler, LostCheckpoint::Settled);
+        }
+
+        for _ in 0..2 {
+            pusher.advance().await.unwrap();
+        }
+        assert!(pusher.pending_gaps.contains_key(&seq));
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 0);
+        assert!(!pusher.lost_checkpoints.contains_key(&seq));
+        assert!(!cache.is_checkpoint_pinned(seq));
+
+        pusher.pending_gaps.get_mut(&seq).unwrap().first_seen =
+            Instant::now() - Duration::from_secs(601);
+        pusher.advance().await.unwrap();
+        assert!(pusher.pending_gaps.is_empty());
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(fx.metrics.pusher_lost_checkpoints_overflow_total.get(), 1);
+        assert!(recorded(&fx).is_empty());
+    }
+
+    /// A checkpoint whose Sui epoch's committee is not installed yet is a wait,
+    /// not a verification failure: no security-critical error, and one info
+    /// line per epoch however often the retry hits it. A checkpoint that does
+    /// not verify — here, signed by another committee — is still refused at
+    /// `ERROR` with `security_critical`, on every attempt.
+    #[tokio::test]
+    async fn a_missing_committee_is_logged_as_a_wait_not_a_security_failure() {
+        let fx = backfill_fixture();
+        let cache = durable_cache(&fx, &[]);
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let entry = bag_entry(&pusher, 0xE1, 7);
+        let next_committee =
+            Committee::new(1, fx.committee.voting_rights.iter().cloned().collect());
+        pusher.transport = fullnode_at_cursor(
+            &fx,
+            HashMap::from([
+                (
+                    42,
+                    checkpoint_writing(&next_committee, &fx.keys, 42, &[slice::from_ref(&entry)]),
+                ),
+                (43, unfoldable_checkpoint(43, &bag_entry(&pusher, 0xE2, 7))),
+            ]),
+            &[],
+        );
+        gap_seen(&mut pusher, 42, Duration::ZERO);
+        gap_seen(&mut pusher, 43, Duration::ZERO);
+
+        let (logs, _guard) = CapturedLogs::start();
+        for _ in 0..2 {
+            pusher.advance().await.unwrap();
+        }
+        assert_eq!(
+            pusher.pending_gaps.keys().copied().collect::<Vec<_>>(),
+            vec![42, 43],
+            "neither folds"
+        );
+        let text = logs.text();
+        let security: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("security_critical=true"))
+            .collect();
+        assert_eq!(
+            security.len(),
+            2,
+            "the bad signature, once per attempt: {text}"
+        );
+        for line in &security {
+            assert!(line.contains("ERROR"), "{line}");
+            assert!(line.contains("seq=43"), "only the bad signature: {line}");
+            assert!(line.contains("refusing to fold a checkpoint"), "{line}");
+        }
+        let waits: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("waits for its Sui epoch's committee"))
+            .collect();
+        assert_eq!(waits.len(), 1, "once per epoch: {text}");
+        assert!(waits[0].contains("INFO"), "{}", waits[0]);
+        assert!(waits[0].contains("seq=42"), "{}", waits[0]);
+        assert!(waits[0].contains("epoch=1"), "{}", waits[0]);
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("ERROR") && line.contains("seq=42")),
+            "{text}"
+        );
+    }
+
     // ---- folded objects are the attested ones ----
 
     /// Everything logged on this thread while its [`LogGuard`] lives. The
@@ -4670,138 +7020,933 @@ mod tests {
         assert_eq!(page_ids(direct), vec![entry.id()]);
     }
 
-    /// One-off check against production data: the public mainnet archive
-    /// still serves the built-in backfill checkpoint, this binary decodes it,
-    /// and it carries the epoch-463 reconfiguration request's `session_events`
-    /// bag entry at the expected reference — as an object the pusher selects
-    /// as Ika-relevant, bound to the checkpoint's committee-signed artifacts
-    /// digest. (The committee signature itself needs the Sui epoch's committee,
-    /// which only a node's committee chain holds.) Ignored: needs the network,
-    /// and the archive keeps ordinary checkpoints about 30 days.
+    /// A checkpoint whose effects write an object version twice is refused
+    /// with an error by the archive verification and by the fold's entry
+    /// builder.
     #[tokio::test]
-    #[ignore = "network: downloads mainnet checkpoint 342064089 from the public Sui archive"]
-    async fn mainnet_backfill_checkpoint_carries_the_reconfiguration_bag_entry() {
-        use ika_config::node::{
-            SUI_MAINNET_CHECKPOINT_ARCHIVE_URL, SuiChainIdentifier,
-            builtin_sui_checkpoint_archive_backfill, compiled_in_ika_identity,
-        };
-        use ika_sui_client::archive::SuiCheckpointArchive;
-        use sui_types::transaction::{TransactionDataAPI, TransactionExpiration};
-
-        const SEQ: CheckpointSequenceNumber = 342_064_089;
-        assert!(
-            builtin_sui_checkpoint_archive_backfill(SuiChainIdentifier::Mainnet).contains(&SEQ)
+    async fn a_checkpoint_whose_effects_repeat_a_version_is_refused() {
+        let fx = backfill_fixture();
+        let cache: SharedVerifiedStateCache = Arc::new(VerifiedStateCache::new());
+        let pusher = backfill_pusher(&fx, cache).await;
+        let package = ika_package_of(&pusher);
+        let object = ika_object(
+            package,
+            ObjectID::from_single_byte(0xC3),
+            7,
+            Owner::ObjectOwner(ObjectID::from_single_byte(0xBA).into()),
         );
-        let entry_id = ObjectID::from_hex_literal(
-            "0x5359578bb4ae585be23731f7743103bab9622935f5f837c72c98bfd261d05ac8",
-        )
-        .unwrap();
-        let bag = ObjectID::from_hex_literal(
-            "0x0c6dbdfb925fcf70d59525e72c9f9c9a0889e2486b263e133713d1db5d4d1108",
-        )
-        .unwrap();
+        let seq = BACKFILL_CURSOR + 1;
+        let mut blob =
+            checkpoint_writing(&fx.committee, &fx.keys, seq, &[slice::from_ref(&object)]);
+        blob.transactions.push(blob.transactions[0].clone());
 
-        let archive = SuiCheckpointArchive::new(SUI_MAINNET_CHECKPOINT_ARCHIVE_URL, vec![]);
-        let data = tokio::time::timeout(
-            ARCHIVE_BACKFILL_FETCH_TIMEOUT,
-            archive.fetch_checkpoint_data(SEQ),
+        let Err(error) = pusher.verify_archive_checkpoint(seq, &blob) else {
+            panic!("the archive verification must refuse a repeated version");
+        };
+        assert!(error.to_string().contains("written at version"), "{error}");
+        let Err(error) = pusher.build_entries(&blob) else {
+            panic!("the fold must refuse a repeated version");
+        };
+        assert!(error.to_string().contains("written at version"), "{error}");
+    }
+
+    /// A fullnode for the gap tests: it answers checkpoint fetches as
+    /// `control` says (counting each in `control.completed`), serves
+    /// `checkpoints`, reports `latest` as its head and `live` as the current
+    /// objects.
+    fn gap_fullnode(
+        control: Arc<FetchControl>,
+        latest: CertifiedCheckpointSummary,
+        checkpoints: HashMap<CheckpointSequenceNumber, CheckpointData>,
+        live: &[&Object],
+    ) -> Arc<dyn SuiTransport> {
+        Arc::new(MockTransport {
+            fetch_control: Some(control),
+            latest_summary_pruned: false,
+            latest,
+            checkpoints,
+            eoe_seqs: HashMap::new(),
+            live_objects: live.iter().map(|o| (o.id(), (*o).clone())).collect(),
+        })
+    }
+
+    /// How many times the fullnode was asked for checkpoint `seq` whole.
+    fn fullnode_reads(control: &FetchControl, seq: CheckpointSequenceNumber) -> usize {
+        control
+            .completed
+            .lock()
+            .iter()
+            .filter(|read| **read == seq)
+            .count()
+    }
+
+    /// Age pending gap `seq` so it is `age` old and its archive retry is due.
+    fn age_gap(pusher: &mut IkaCheckpointPusher, seq: CheckpointSequenceNumber, age: Duration) {
+        let gap = pusher
+            .pending_gaps
+            .get_mut(&seq)
+            .expect("the gap is pending");
+        gap.first_seen = Instant::now() - age;
+        gap.last_archive_attempt = gap
+            .last_archive_attempt
+            .map(|_| Instant::now() - Duration::from_secs(6));
+    }
+
+    /// An Ika object the gap tests write at `version`.
+    fn gap_object(pusher: &IkaCheckpointPusher, id: u8, version: u64) -> Object {
+        ika_object(
+            ika_package_of(pusher),
+            ObjectID::from_single_byte(id),
+            version,
+            Owner::ObjectOwner(ObjectID::from_single_byte(0xBA).into()),
+        )
+    }
+
+    /// End to end: an object is cached at version 7, and the next checkpoint,
+    /// which writes it at version 8, is too large to read whole from the
+    /// fullnode. The gap is repaired from the archive, whose read is bounded
+    /// by the object-state cap, so the cache serves version 8 — not the
+    /// stale version 7 — and the fullnode is not asked for the checkpoint
+    /// again.
+    #[tokio::test]
+    async fn a_too_large_checkpoint_over_a_cached_object_is_repaired_from_the_archive() {
+        let fx = backfill_fixture();
+        let cache: SharedVerifiedStateCache = Arc::new(VerifiedStateCache::new());
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let (cached, written) = (gap_object(&pusher, 0xC7, 7), gap_object(&pusher, 0xC7, 8));
+        let (before, large) = (BACKFILL_CURSOR + 1, BACKFILL_CURSOR + 2);
+        let first =
+            checkpoint_writing(&fx.committee, &fx.keys, before, &[slice::from_ref(&cached)]);
+        let second =
+            checkpoint_writing(&fx.committee, &fx.keys, large, &[slice::from_ref(&written)]);
+        let control = Arc::new(FetchControl {
+            delays: HashMap::from([(before, Duration::ZERO), (large, Duration::ZERO)]),
+            too_large: HashSet::from([large]),
+            ..Default::default()
+        });
+        pusher.transport = gap_fullnode(
+            control.clone(),
+            second.checkpoint_summary.clone(),
+            HashMap::from([(before, first), (large, second.clone())]),
+            &[&written],
+        );
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(large, second)]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+
+        pusher.advance().await.unwrap();
+        assert_eq!(cache.get(cached.id()).unwrap().object.version().value(), 7);
+        assert!(pusher.pending_gaps[&large].observed_too_large);
+
+        age_gap(&mut pusher, large, Duration::from_secs(6));
+        pusher.advance().await.unwrap();
+
+        assert_eq!(
+            cache.get(cached.id()).unwrap().object.version().value(),
+            8,
+            "the checkpoint the fullnode could not serve whole is folded from the archive"
+        );
+        assert!(!pusher.pending_gaps.contains_key(&large));
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(fx.metrics.pusher_gap_archive_repairs_total.get(), 1);
+        assert_eq!(
+            fullnode_reads(&control, large),
+            1,
+            "read whole once, by the scan"
+        );
+        assert!(recorded(&fx).is_empty(), "a repaired gap leaves no record");
+    }
+
+    /// End to end, when the archive cannot serve the too-large checkpoint
+    /// before the gap's deadline: the gap is dropped, counted and recorded as
+    /// lost — persisted, pinned and scheduled for the backfill, like any
+    /// dropped gap — and the backfill folds version 8 once the archive holds
+    /// the checkpoint. The fullnode is never asked for it whole again.
+    #[tokio::test]
+    async fn a_too_large_checkpoint_the_archive_lacks_is_recorded_and_backfilled() {
+        let fx = backfill_fixture();
+        let cache: SharedVerifiedStateCache = Arc::new(VerifiedStateCache::new());
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let (cached, written) = (gap_object(&pusher, 0xC8, 7), gap_object(&pusher, 0xC8, 8));
+        let (before, large) = (BACKFILL_CURSOR + 1, BACKFILL_CURSOR + 2);
+        let first =
+            checkpoint_writing(&fx.committee, &fx.keys, before, &[slice::from_ref(&cached)]);
+        let second =
+            checkpoint_writing(&fx.committee, &fx.keys, large, &[slice::from_ref(&written)]);
+        let control = Arc::new(FetchControl {
+            delays: HashMap::from([(before, Duration::ZERO), (large, Duration::ZERO)]),
+            too_large: HashSet::from([large]),
+            ..Default::default()
+        });
+        pusher.transport = gap_fullnode(
+            control.clone(),
+            second.checkpoint_summary.clone(),
+            HashMap::from([(before, first)]),
+            &[&written],
+        );
+        let empty_archive = Arc::new(MockCheckpointArchive::default());
+        pusher.archive = Some(empty_archive.clone());
+
+        pusher.advance().await.unwrap();
+        age_gap(&mut pusher, large, Duration::from_secs(6));
+        pusher.advance().await.unwrap();
+        assert_eq!(empty_archive.fetches.load(Ordering::Relaxed), 1);
+        assert!(pusher.pending_gaps.contains_key(&large));
+
+        age_gap(&mut pusher, large, Duration::from_secs(601));
+        pusher.advance().await.unwrap();
+        assert!(!pusher.pending_gaps.contains_key(&large), "dropped");
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(
+            recorded(&fx),
+            BTreeMap::from([(large, LostCheckpoint::NEW)])
+        );
+        assert!(pusher.lost_checkpoints.contains_key(&large));
+        assert!(cache.is_checkpoint_pinned(large));
+        assert!(pusher.archive_backfill.contains_key(&large));
+
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(large, second)]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        tick_backfill(&mut pusher).await;
+
+        assert_eq!(
+            cache.get(cached.id()).unwrap().object.version().value(),
+            8,
+            "the backfill folds the recorded checkpoint"
+        );
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fullnode_reads(&control, large),
+            1,
+            "read whole once, by the scan"
+        );
+    }
+
+    /// Once the fullnode has answered a gap as too large, the gap is never
+    /// read whole from the fullnode again — not on later ticks, and not when
+    /// the fullnode would now answer — and goes to the archive instead.
+    #[tokio::test]
+    async fn a_gap_found_too_large_is_never_read_whole_from_the_fullnode_again() {
+        let fx = backfill_fixture();
+        let cache: SharedVerifiedStateCache = Arc::new(VerifiedStateCache::new());
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let object = gap_object(&pusher, 0xC9, 7);
+        let seq = BACKFILL_CURSOR + 1;
+        let blob = checkpoint_writing(&fx.committee, &fx.keys, seq, &[slice::from_ref(&object)]);
+        let latest = blob.checkpoint_summary.clone();
+        let too_large = Arc::new(FetchControl {
+            delays: HashMap::from([(seq, Duration::ZERO)]),
+            too_large: HashSet::from([seq]),
+            ..Default::default()
+        });
+        pusher.transport = gap_fullnode(too_large.clone(), latest.clone(), HashMap::new(), &[]);
+        let archive = Arc::new(MockCheckpointArchive::default());
+        pusher.archive = Some(archive.clone());
+
+        pusher.advance().await.unwrap();
+        assert_eq!(fullnode_reads(&too_large, seq), 1);
+        for _ in 0..3 {
+            age_gap(&mut pusher, seq, Duration::from_secs(6));
+            pusher.advance().await.unwrap();
+        }
+        assert_eq!(
+            fullnode_reads(&too_large, seq),
+            1,
+            "a gap found too large must not be read whole from the fullnode again"
+        );
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 3);
+
+        // A fullnode that would now serve the checkpoint is not asked either.
+        let serving = Arc::new(FetchControl {
+            delays: HashMap::from([(seq, Duration::ZERO)]),
+            ..Default::default()
+        });
+        pusher.transport = gap_fullnode(serving.clone(), latest, HashMap::from([(seq, blob)]), &[]);
+        age_gap(&mut pusher, seq, Duration::from_secs(6));
+        pusher.advance().await.unwrap();
+        assert_eq!(fullnode_reads(&serving, seq), 0);
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 4);
+        assert!(pusher.pending_gaps.contains_key(&seq));
+    }
+
+    /// A gap the fullnode answers NotFound goes to the archive, and an
+    /// archive blob with more object states than the cap is refused before
+    /// its tree is built and not fetched again for the gap. At the deadline
+    /// the gap is recorded as lost like any other. The backfill's read is
+    /// bounded the same way, and counted as `over_state_cap`, not as a failed
+    /// verification. The checkpoint folds once it is within the cap: the cap
+    /// refuses only above it.
+    #[tokio::test]
+    async fn an_archive_checkpoint_over_the_state_cap_is_refused_and_recorded() {
+        let fx = backfill_fixture();
+        let cache: SharedVerifiedStateCache = Arc::new(VerifiedStateCache::new());
+        let mut pusher = backfill_pusher(&fx, cache.clone()).await;
+        let objects = [gap_object(&pusher, 0xCA, 7), gap_object(&pusher, 0xCB, 7)];
+        let seq = BACKFILL_CURSOR + 1;
+        let blob = checkpoint_writing(&fx.committee, &fx.keys, seq, &[&objects]);
+        let control = Arc::new(FetchControl {
+            delays: HashMap::from([(seq, Duration::ZERO)]),
+            ..Default::default()
+        });
+        pusher.transport = gap_fullnode(
+            control.clone(),
+            blob.checkpoint_summary.clone(),
+            HashMap::new(),
+            &[&objects[0], &objects[1]],
+        );
+        let archive = Arc::new(MockCheckpointArchive {
+            checkpoints: HashMap::from([(seq, blob)]),
+            ..Default::default()
+        });
+        pusher.archive = Some(archive.clone());
+        pusher.max_checkpoint_object_states = 1;
+
+        pusher.advance().await.unwrap();
+        assert!(
+            !pusher.pending_gaps[&seq].observed_too_large,
+            "NotFound, not too large"
+        );
+        age_gap(&mut pusher, seq, Duration::from_secs(6));
+        pusher.advance().await.unwrap();
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 1);
+        assert!(pusher.pending_gaps[&seq].archive_over_state_cap);
+        assert!(cache.is_empty());
+
+        age_gap(&mut pusher, seq, Duration::from_secs(6));
+        pusher.advance().await.unwrap();
+        assert_eq!(
+            archive.fetches.load(Ordering::Relaxed),
+            1,
+            "a blob over the cap is not fetched again for the gap"
+        );
+
+        age_gap(&mut pusher, seq, Duration::from_secs(601));
+        pusher.advance().await.unwrap();
+        assert!(!pusher.pending_gaps.contains_key(&seq));
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 1);
+        assert_eq!(recorded(&fx), BTreeMap::from([(seq, LostCheckpoint::NEW)]));
+        assert!(cache.is_checkpoint_pinned(seq));
+
+        tick_backfill(&mut pusher).await;
+        assert_eq!(archive.fetches.load(Ordering::Relaxed), 2);
+        assert_eq!(backfill_failures(&fx.metrics, "over_state_cap"), 1);
+        assert_eq!(backfill_failures(&fx.metrics, "verification"), 0);
+        assert!(cache.is_empty(), "nothing over the cap is folded");
+        assert!(recorded(&fx).contains_key(&seq), "the record stays");
+        assert!(
+            pusher.archive_backfill.contains_key(&seq),
+            "the backfill retries"
+        );
+
+        pusher.max_checkpoint_object_states = 2;
+        pusher.archive_backfill.get_mut(&seq).unwrap().next_attempt = Instant::now();
+        tick_backfill(&mut pusher).await;
+        assert_eq!(backfill_outcome(&fx.metrics, "folded"), 1);
+        assert_eq!(cache.len(), 2, "at the cap the checkpoint folds");
+    }
+
+    /// The far-behind fast-forward records a sacrificed gap once too large to
+    /// read whole like any other: the backfill's read is bounded by the
+    /// object-state cap.
+    #[tokio::test]
+    async fn a_far_behind_fast_forward_records_a_gap_once_too_large() {
+        let fx = backfill_fixture();
+        let mut pusher = backfill_pusher(&fx, durable_cache(&fx, &[])).await;
+        pusher.transport = transport_reporting(
+            &fx.committee,
+            &fx.keys,
+            BACKFILL_CURSOR + 1_500,
+            HashMap::new(),
+        );
+        pusher.archive = Some(Arc::new(MockCheckpointArchive::default()));
+        for (seq, observed_too_large) in [(50, false), (60, true)] {
+            pusher.pending_gaps.insert(
+                seq,
+                PendingGap {
+                    first_seen: Instant::now(),
+                    last_archive_attempt: None,
+                    observed_too_large,
+                    archive_over_state_cap: false,
+                },
+            );
+        }
+
+        // Propose, then confirm, the fast-forward; then the tick that starts
+        // the backfill.
+        pusher.advance().await.unwrap();
+        assert_eq!(pusher.cursor, BACKFILL_CURSOR);
+        pusher.advance().await.unwrap();
+        assert_eq!(pusher.cursor, BACKFILL_CURSOR + 1_500);
+        pusher.advance().await.unwrap();
+
+        assert_eq!(fx.metrics.pusher_gap_dropped_total.get(), 2);
+        assert_eq!(
+            recorded(&fx).into_keys().collect::<Vec<_>>(),
+            vec![50, 60],
+            "both sacrificed gaps are recorded"
+        );
+        assert!(pusher.archive_backfill.contains_key(&60));
+    }
+
+    // ---- a frozen own fullnode ----
+
+    /// The cursor the frozen-fullnode tests resume from.
+    const UPSTREAM_CURSOR: CheckpointSequenceNumber = 100;
+    /// What the last-advance gauge is overwritten with, so a tick that
+    /// rewrites it shows: real stamps are the current Unix time.
+    const STALE_STAMP: i64 = 1;
+    const FROZEN: &str = "Sui fullnode is not advancing";
+    const RECOVERED: &str = "Sui fullnode is advancing again";
+
+    struct UpstreamFixture {
+        committee: Committee,
+        keys: Vec<AuthorityKeyPair>,
+        metrics: Arc<OcsMetrics>,
+        perpetual: Arc<AuthorityPerpetualTables>,
+        committees: Arc<CommitteeStore>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Tables, a committee and fresh metrics, with the pusher's cursor
+    /// persisted at `cursor` when there is one.
+    fn upstream_fixture(cursor: Option<CheckpointSequenceNumber>) -> UpstreamFixture {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let dir = tempfile::tempdir().unwrap();
+        let perpetual = Arc::new(AuthorityPerpetualTables::open(dir.path(), None));
+        let committees = Arc::new(
+            CommitteeStore::open(
+                perpetual.clone(),
+                Some(CommitteeBootstrap::Genesis(committee.clone())),
+            )
+            .unwrap(),
+        );
+        if let Some(cursor) = cursor {
+            perpetual.put_sui_pusher_last_seq(cursor).unwrap();
+        }
+        UpstreamFixture {
+            committee,
+            keys,
+            metrics: OcsMetrics::new_for_testing(),
+            perpetual,
+            committees,
+            _dir: dir,
+        }
+    }
+
+    /// A pusher resumed at `UPSTREAM_CURSOR`, its fullnode at that height,
+    /// not ticked yet.
+    async fn fresh_upstream_pusher() -> (UpstreamFixture, IkaCheckpointPusher) {
+        let fx = upstream_fixture(Some(UPSTREAM_CURSOR));
+        let pusher = pusher_over_with_cache(
+            fx.perpetual.clone(),
+            fx.committees.clone(),
+            fx.fullnode_at_height(UPSTREAM_CURSOR),
+            Arc::new(VerifiedStateCache::new()),
+            fx.metrics.clone(),
+        )
+        .await;
+        (fx, pusher)
+    }
+
+    impl UpstreamFixture {
+        /// The node's own fullnode with its latest checkpoint at `height`,
+        /// serving that checkpoint: a tick one behind it scans just that one.
+        fn fullnode_at_height(&self, height: CheckpointSequenceNumber) -> Arc<dyn SuiTransport> {
+            transport_reporting(
+                &self.committee,
+                &self.keys,
+                height,
+                HashMap::from([(
+                    height,
+                    plain_checkpoint(&self.committee, &self.keys, height),
+                )]),
+            )
+        }
+
+        fn last_advance(&self) -> i64 {
+            self.metrics
+                .pusher_upstream_last_advance_timestamp_seconds
+                .get()
+        }
+
+        fn stale_last_advance(&self) {
+            self.metrics
+                .pusher_upstream_last_advance_timestamp_seconds
+                .set(STALE_STAMP);
+        }
+
+        fn probe_failures(&self) -> u64 {
+            self.metrics.pusher_watermark_probe_failures_total.get()
+        }
+    }
+
+    /// A pusher resumed at `UPSTREAM_CURSOR` whose fullnode answered
+    /// `UPSTREAM_CURSOR` (the baseline) and then advanced once, to
+    /// `UPSTREAM_CURSOR + 1`, at the current paused instant — after which the
+    /// last-advance gauge holds [`STALE_STAMP`].
+    async fn advanced_once() -> (UpstreamFixture, IkaCheckpointPusher) {
+        let started = unix_now_secs();
+        let (fx, mut pusher) = fresh_upstream_pusher().await;
+        assert!(
+            fx.last_advance() >= started,
+            "the pusher's start stands in for the first advance"
+        );
+        pusher.advance().await.unwrap();
+        pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 1);
+        fx.stale_last_advance();
+        pusher.advance().await.unwrap();
+        assert!(fx.last_advance() >= started, "an advance stamps the gauge");
+        assert_eq!(pusher.cursor, UPSTREAM_CURSOR + 1);
+        fx.stale_last_advance();
+        (fx, pusher)
+    }
+
+    fn lines_with(logs: &CapturedLogs, needle: &str) -> Vec<String> {
+        logs.text()
+            .lines()
+            .filter(|line| line.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn assert_carries(line: &str, expected: &[&str]) {
+        for expected in expected {
+            assert!(line.contains(expected), "must carry {expected:?}: {line}");
+        }
+    }
+
+    /// The production case: the node's own fullnode stops answering. Every
+    /// probe fails, so the tick ends before the lag gauges are touched and they
+    /// keep their last healthy values. The failures count, the last-advance
+    /// gauge stays where the last advance left it, and once the watermark has
+    /// not advanced for five minutes one ERROR says so.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_fullnode_is_reported_frozen_once_past_the_threshold() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = advanced_once().await;
+        pusher.transport = fullnode_probed(
+            fx.fullnode_at_height(UPSTREAM_CURSOR + 1),
+            WatermarkProbe::Fails,
+        );
+
+        for wait in [0, 299] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            assert!(pusher.advance().await.is_err());
+        }
+        assert!(lines_with(&logs, FROZEN).is_empty(), "under the threshold");
+        for wait in [1, 120] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            assert!(pusher.advance().await.is_err());
+        }
+
+        assert_eq!(fx.probe_failures(), 4);
+        assert_eq!(
+            fx.last_advance(),
+            STALE_STAMP,
+            "a failed probe is no advance"
+        );
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "latched to the transition: {frozen:?}");
+        assert_carries(
+            &frozen[0],
+            &[
+                "ERROR",
+                "cursor=101",
+                "last_seen_watermark=101",
+                "frozen_secs=300",
+                "connection refused",
+            ],
+        );
+        assert_eq!(
+            fx.metrics.pusher_stalled.get(),
+            0,
+            "the legacy lag flag keeps its meaning"
+        );
+        assert_eq!(fx.metrics.pusher_lag_checkpoints.get(), 1);
+    }
+
+    /// A fullnode that answers but has stopped syncing: the lag is measured
+    /// against its own watermark and reads 0. The answers are no advance, so
+    /// the freeze is reported the same way, naming no probe error.
+    #[tokio::test(start_paused = true)]
+    async fn a_fullnode_that_answers_but_stops_advancing_is_reported_frozen() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = advanced_once().await;
+
+        for wait in [0, 299] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            pusher.advance().await.unwrap();
+        }
+        assert!(lines_with(&logs, FROZEN).is_empty(), "under the threshold");
+        for wait in [1, 120] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            pusher.advance().await.unwrap();
+        }
+
+        assert_eq!(fx.probe_failures(), 0);
+        assert_eq!(
+            fx.last_advance(),
+            STALE_STAMP,
+            "an unchanged answer is no advance"
+        );
+        assert_eq!(fx.metrics.pusher_lag_checkpoints.get(), 0);
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "latched to the transition: {frozen:?}");
+        assert_carries(
+            &frozen[0],
+            &[
+                "ERROR",
+                "cursor=101",
+                "last_seen_watermark=101",
+                "frozen_secs=300",
+                "the fullnode answers",
+            ],
+        );
+    }
+
+    /// The fullnode comes back: the first answer above the previous one ends
+    /// the stretch with one INFO and stamps the gauge, and a later freeze is
+    /// reported again, with its own cause rather than the old probe error.
+    #[tokio::test(start_paused = true)]
+    async fn a_fullnode_that_advances_again_is_reported_recovered_once() {
+        let (logs, _guard) = CapturedLogs::start();
+        let started = unix_now_secs();
+        let (fx, mut pusher) = advanced_once().await;
+        let frozen_state = pusher.upstream_frozen();
+        pusher.transport = fullnode_probed(
+            fx.fullnode_at_height(UPSTREAM_CURSOR + 1),
+            WatermarkProbe::Fails,
+        );
+        assert!(pusher.advance().await.is_err());
+        assert!(!*frozen_state.borrow());
+        tokio::time::advance(Duration::from_secs(400)).await;
+        assert!(pusher.advance().await.is_err());
+        assert_eq!(lines_with(&logs, FROZEN).len(), 1);
+        assert!(*frozen_state.borrow(), "set where the report latch flips");
+
+        pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 2);
+        pusher.advance().await.unwrap();
+        assert!(fx.last_advance() >= started, "the advance stamps the gauge");
+        assert!(
+            !*frozen_state.borrow(),
+            "cleared where the report latch flips"
+        );
+        let recovered = lines_with(&logs, RECOVERED);
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert_carries(
+            &recovered[0],
+            &[
+                "INFO",
+                "cursor=101",
+                "last_seen_watermark=102",
+                "was_frozen_secs=400",
+            ],
+        );
+        assert_eq!(pusher.cursor, UPSTREAM_CURSOR + 2, "and the scan resumes");
+
+        pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 3);
+        pusher.advance().await.unwrap();
+        assert_eq!(lines_with(&logs, RECOVERED).len(), 1, "once per stretch");
+        assert_eq!(lines_with(&logs, FROZEN).len(), 1);
+
+        tokio::time::advance(Duration::from_secs(300)).await;
+        pusher.advance().await.unwrap();
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 2, "the latch re-arms: {frozen:?}");
+        assert_carries(
+            &frozen[1],
+            &["last_seen_watermark=103", "the fullnode answers"],
+        );
+    }
+
+    /// A healthy fullnode advancing between every probe never trips the check
+    /// — including across a gap between probes longer than the threshold (a
+    /// tick held by slow fetches): the probe that ends it sees the advance.
+    /// Every advance stamps the gauge.
+    #[tokio::test(start_paused = true)]
+    async fn an_advancing_fullnode_is_never_reported_frozen() {
+        let (logs, _guard) = CapturedLogs::start();
+        let started = unix_now_secs();
+        let (fx, mut pusher) = advanced_once().await;
+        let mut height = UPSTREAM_CURSOR + 1;
+        for wait in [1, 30, 120, 299, 600, 30, 1] {
+            tokio::time::advance(Duration::from_secs(wait)).await;
+            height += 1;
+            pusher.transport = fx.fullnode_at_height(height);
+            fx.stale_last_advance();
+            pusher.advance().await.unwrap();
+            assert!(
+                fx.last_advance() >= started,
+                "every advance stamps the gauge"
+            );
+        }
+
+        assert_eq!(pusher.cursor, height);
+        assert_eq!(fx.probe_failures(), 0);
+        assert!(lines_with(&logs, FROZEN).is_empty());
+        assert!(lines_with(&logs, RECOVERED).is_empty());
+    }
+
+    /// A fullnode that never answers the probe: each probe fails at its
+    /// deadline instead of holding the tick forever, and the freeze is reported
+    /// like an unreachable fullnode's.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_probe_fails_at_its_deadline_and_is_reported_frozen() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = advanced_once().await;
+        pusher.transport = fullnode_probed(
+            fx.fullnode_at_height(UPSTREAM_CURSOR + 1),
+            WatermarkProbe::Hangs,
+        );
+
+        let started = TokioInstant::now();
+        for _ in 0..5 {
+            let tick = tokio::time::timeout(Duration::from_secs(3_600), pusher.advance())
+                .await
+                .expect("a hung probe must not hold the tick");
+            assert!(tick.unwrap_err().to_string().contains("deadline"));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= 5 * WATERMARK_PROBE_TIMEOUT
+                && elapsed < 5 * WATERMARK_PROBE_TIMEOUT + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        assert_eq!(fx.probe_failures(), 5);
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "{frozen:?}");
+        assert_carries(&frozen[0], &["ERROR", "frozen_secs=300", "deadline"]);
+    }
+
+    /// Two stuck backends behind one endpoint, answering in turn: an answer of
+    /// the higher one is above the previous answer, but once the scan has
+    /// reached it, not above the cursor, so it is no advance.
+    #[tokio::test(start_paused = true)]
+    async fn a_fullnode_alternating_between_two_stuck_heights_is_reported_frozen() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = advanced_once().await;
+        pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 2);
+        pusher.advance().await.unwrap();
+        assert_eq!(pusher.cursor, UPSTREAM_CURSOR + 2);
+        fx.stale_last_advance();
+
+        for step in 0..32u64 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 1 + step % 2);
+            pusher.advance().await.unwrap();
+        }
+
+        assert_eq!(
+            fx.last_advance(),
+            STALE_STAMP,
+            "no answer is past the cursor"
+        );
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "{frozen:?}");
+        assert_carries(&frozen[0], &["ERROR", "cursor=102", "frozen_secs=300"]);
+    }
+
+    /// A fullnode that fell back behind the cursor and climbs again: its
+    /// answers rise, but none is past the cursor, so the pusher gets nothing
+    /// new and the freeze is reported. Passing the cursor ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_fullnode_climbing_back_below_the_cursor_is_reported_frozen() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = advanced_once().await;
+
+        for height in 90..=UPSTREAM_CURSOR + 1 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            pusher.transport = fx.fullnode_at_height(height);
+            pusher.advance().await.unwrap();
+        }
+        assert_eq!(
+            fx.last_advance(),
+            STALE_STAMP,
+            "no answer is past the cursor"
+        );
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "{frozen:?}");
+        assert_carries(&frozen[0], &["frozen_secs=300", "cursor=101"]);
+
+        pusher.transport = fx.fullnode_at_height(UPSTREAM_CURSOR + 2);
+        pusher.advance().await.unwrap();
+        assert_ne!(fx.last_advance(), STALE_STAMP);
+        let recovered = lines_with(&logs, RECOVERED);
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert_carries(&recovered[0], &["was_frozen_secs=360"]);
+    }
+
+    /// A checkpoint fetch that never returns holds the tick, so no probe runs
+    /// after it. The check in `run` still reports the freeze, and sets the
+    /// frozen state, once past the threshold.
+    #[tokio::test(start_paused = true)]
+    async fn a_scan_fetch_that_hangs_still_reports_the_freeze() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = fresh_upstream_pusher().await;
+        pusher.transport = fullnode_hanging_on(
+            fx.fullnode_at_height(UPSTREAM_CURSOR + 1),
+            &[UPSTREAM_CURSOR + 1],
+        );
+        let frozen_state = pusher.upstream_frozen();
+        let running = tokio::spawn(pusher.run());
+
+        sleep(Duration::from_secs(295)).await;
+        assert!(lines_with(&logs, FROZEN).is_empty(), "under the threshold");
+        assert!(!*frozen_state.borrow());
+        sleep(Duration::from_secs(20)).await;
+        running.abort();
+
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "{frozen:?}");
+        assert_carries(
+            &frozen[0],
+            &[
+                "ERROR",
+                "cursor=100",
+                "last_seen_watermark=101",
+                "frozen_secs=300",
+                "pusher_tick_running_secs=",
+                "in the current pusher tick has not returned for",
+            ],
+        );
+        assert!(
+            !frozen[0].contains("the fullnode answers"),
+            "the fullnode answered past the cursor; a read is what is stuck: {}",
+            frozen[0]
+        );
+        assert!(*frozen_state.borrow());
+    }
+
+    /// The same for a pending-gap retry that never returns: it runs before
+    /// the probe, so no probe has answered at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_gap_retry_that_hangs_still_reports_the_freeze() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = fresh_upstream_pusher().await;
+        pusher.transport = fullnode_hanging_on(fx.fullnode_at_height(UPSTREAM_CURSOR), &[95]);
+        gap_seen(&mut pusher, 95, Duration::ZERO);
+        let running = tokio::spawn(pusher.run());
+
+        sleep(Duration::from_secs(315)).await;
+        running.abort();
+
+        let frozen = lines_with(&logs, FROZEN);
+        assert_eq!(frozen.len(), 1, "{frozen:?}");
+        assert_carries(
+            &frozen[0],
+            &[
+                "ERROR",
+                "last_seen_watermark=none since this process started",
+                "in the current pusher tick has not returned for",
+            ],
+        );
+        assert_eq!(fx.probe_failures(), 0, "the probe never ran");
+    }
+
+    /// A node that started the clock at boot keeps that start when its pusher
+    /// is built late, so the time the pusher took to start counts; on its own
+    /// the pusher starts the clock when built.
+    #[tokio::test]
+    async fn a_pusher_built_late_keeps_the_boot_start_of_the_clock() {
+        let fx = upstream_fixture(Some(UPSTREAM_CURSOR));
+        fx.metrics.start_pusher_upstream_clock();
+        assert!(fx.last_advance() > 0);
+        fx.stale_last_advance();
+        pusher_over_with_cache(
+            fx.perpetual.clone(),
+            fx.committees.clone(),
+            fx.fullnode_at_height(UPSTREAM_CURSOR),
+            Arc::new(VerifiedStateCache::new()),
+            fx.metrics.clone(),
+        )
+        .await;
+        assert_eq!(fx.last_advance(), STALE_STAMP, "the boot start is kept");
+
+        let (fresh, _pusher) = fresh_upstream_pusher().await;
+        assert!(fresh.last_advance() > STALE_STAMP, "started when built");
+    }
+
+    /// First start against a fullnode whose watermark probe never answers:
+    /// the construction fails at the probe deadline, so the node's start loop
+    /// retries instead of waiting forever, and the failure counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_start_against_a_hung_probe_fails_at_the_deadline() {
+        let fx = upstream_fixture(None);
+        let built = tokio::time::timeout(
+            Duration::from_secs(3_600),
+            IkaCheckpointPusher::new(
+                fullnode_probed(
+                    fx.fullnode_at_height(UPSTREAM_CURSOR),
+                    WatermarkProbe::Hangs,
+                ),
+                fx.perpetual.clone(),
+                fx.metrics.clone(),
+                &test_packages(),
+                Duration::from_secs(2),
+                Arc::new(VerifiedStateCache::new()),
+                fx.committees.clone(),
+                None,
+            ),
         )
         .await
-        .expect("archive fetch timed out")
-        .expect("archive fetch failed");
-        let summary = &data.checkpoint_summary;
-        assert_eq!(*summary.sequence_number(), SEQ);
-        println!(
-            "checkpoint {SEQ}: Sui epoch {}, timestamp_ms {}, {} transactions",
-            summary.epoch(),
-            summary.timestamp_ms,
-            data.transactions.len()
-        );
-        let validity = data
-            .transactions
-            .iter()
-            .filter(|tx| {
-                matches!(
-                    tx.transaction.transaction_data().expiration(),
-                    TransactionExpiration::Validity { .. }
-                )
-            })
-            .count();
-        println!("transactions with a `Validity` expiration: {validity}");
-        assert!(validity > 0);
+        .expect("the first probe must be bounded");
+        assert!(built.is_err());
+        assert_eq!(fx.probe_failures(), 1);
+    }
 
-        let entry = data
-            .transactions
-            .iter()
-            .flat_map(|tx| tx.output_objects.iter())
-            .find(|o| o.id() == entry_id)
-            .expect("the bag entry is an output object of the checkpoint");
-        assert_eq!(entry.version(), SequenceNumber::from(1_070_029_079u64));
-        assert_eq!(entry.owner(), &Owner::ObjectOwner(bag.into()));
-        let entry_type = entry.data.try_as_move().unwrap().type_().to_string();
-        println!("bag entry type: {entry_type}");
-        assert!(entry_type.starts_with("0x2::dynamic_field::Field<0x2::object::ID,"));
-        assert!(entry_type.contains("DWalletEncryptionKeyReconfigurationRequestEvent"));
+    /// A freeze the timer reported while a read hung clears once that read
+    /// returns and the fullnode advances: one ERROR, then one INFO from the
+    /// tick that sees the advance, and the frozen state goes back to false.
+    #[tokio::test(start_paused = true)]
+    async fn a_freeze_reported_during_a_hung_tick_clears_when_the_fullnode_advances() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (fx, mut pusher) = fresh_upstream_pusher().await;
+        let next = UPSTREAM_CURSOR + 1;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let height = Arc::new(AtomicU64::new(next));
+        pusher.transport = fullnode_held_on(
+            transport_reporting(
+                &fx.committee,
+                &fx.keys,
+                next + 1,
+                HashMap::from([
+                    (next, plain_checkpoint(&fx.committee, &fx.keys, next)),
+                    (
+                        next + 1,
+                        plain_checkpoint(&fx.committee, &fx.keys, next + 1),
+                    ),
+                ]),
+            ),
+            &[next],
+            release.clone(),
+            height.clone(),
+        );
+        let frozen_state = pusher.upstream_frozen();
+        let running = tokio::spawn(pusher.run());
 
-        let identity = compiled_in_ika_identity(SuiChainIdentifier::Mainnet).unwrap();
-        let ika_packages: HashSet<ObjectID> = [
-            identity.ika_package_id,
-            identity.ika_common_package_id,
-            identity.ika_dwallet_2pc_mpc_package_id,
-            identity.ika_dwallet_2pc_mpc_package_id_v2,
-            identity.ika_system_package_id,
-        ]
-        .into();
-        assert!(object_touches_ika(entry, &ika_packages));
-        let ika_objects: Vec<(ObjectID, SequenceNumber, String)> = data
-            .transactions
-            .iter()
-            .flat_map(|tx| tx.output_objects.iter())
-            .filter(|o| object_touches_ika(o, &ika_packages))
-            .map(|o| {
-                (
-                    o.id(),
-                    o.version(),
-                    o.data.try_as_move().unwrap().type_().to_string(),
-                )
-            })
-            .collect();
-        println!(
-            "Ika objects written by the checkpoint ({}):",
-            ika_objects.len()
-        );
-        for (id, version, type_) in &ika_objects {
-            println!("  {id} v{} {type_}", version.value());
-        }
+        sleep(Duration::from_secs(305)).await;
+        assert_eq!(lines_with(&logs, FROZEN).len(), 1, "reported by the timer");
+        assert!(*frozen_state.borrow());
 
-        // The archive verification minus the committee signature: the
-        // artifacts digest the summary commits to is the tree over the blob's
-        // effects, and the bag entry is the attested state in that tree.
-        let tree = ModifiedObjectTree::new(&CheckpointArtifacts::from(&data)).unwrap();
-        let signed = summary.data().checkpoint_artifacts_digest().unwrap();
-        assert_eq!(
-            CheckpointArtifactsDigest::from_artifact_digests(vec![tree.tree_root]).unwrap(),
-            *signed
-        );
-        assert_eq!(
-            tree.get_object_state(entry_id).copied(),
-            Some(entry.compute_object_reference())
-        );
-        // Bound the way `build_entries` binds them: every Ika object the
-        // checkpoint leaves live is an output object at its attested reference.
-        let ika_outputs = ika_outputs_by_id(&data, &ika_packages);
-        for (id, outputs) in &ika_outputs {
-            let attested = *tree.get_object_state(*id).unwrap();
-            if attested.2.is_alive() {
-                attested_output(attested, outputs)
-                    .unwrap_or_else(|e| panic!("Ika object {id} does not bind: {e}"));
-            }
-        }
-        let bound = attested_output(entry.compute_object_reference(), &ika_outputs[&entry_id])
-            .expect("the bag entry binds to its attested state");
-        assert_eq!(
-            bound.compute_object_reference(),
-            entry.compute_object_reference()
+        height.store(next + 1, Ordering::SeqCst);
+        release.notify_one();
+        // Under the timer's 10 s period: the recovery comes from the tick.
+        sleep(Duration::from_secs(2)).await;
+        running.abort();
+
+        assert_eq!(lines_with(&logs, FROZEN).len(), 1);
+        let recovered = lines_with(&logs, RECOVERED);
+        assert_eq!(recovered.len(), 1, "{recovered:?}");
+        assert_carries(&recovered[0], &["INFO", "last_seen_watermark=102"]);
+        assert!(
+            !*frozen_state.borrow(),
+            "cleared where the report latch flips"
         );
     }
 }

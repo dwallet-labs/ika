@@ -18,7 +18,7 @@
 //! the collection `size` it reads from verified parent state.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +49,7 @@ use crate::sui_connector::changeset_receiver::SharedChangesetIndex;
 use crate::sui_connector::committee_store::{CommitteeStore, SummaryVerifyError};
 use crate::sui_connector::ocs_currency::CurrencyVerdict;
 use crate::sui_connector::ocs_metrics::OcsMetrics;
+use crate::sui_connector::peer_fallback::PeerFallback;
 use crate::sui_connector::verified_state_cache::SharedVerifiedStateCache;
 use crate::sui_connector::watermark_guard::WatermarkGuard;
 use ika_network::proof_provider::VerifiedObjectEntry;
@@ -70,6 +71,17 @@ const MAX_VERIFIED_PAGE_ENTRIES: usize = 1024;
 /// one network re-read per anchor per interval, far below the per-tick reach-back
 /// rate that the cache-first anchor path exists to avoid.
 const ANCHOR_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whether a direct read whose own provider answered `NotFound`, with nothing
+/// cached to serve, waits for the peer fallback (see `peer_fallback`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerWait {
+    /// Fail at once; the fallback fills the cache in the background.
+    Never,
+    /// Wait for the attempt: the singleton anchor reads, whose callers (the
+    /// executor's boot barrier) retry until they succeed.
+    WhenNothingCached,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum ReaderError {
@@ -291,6 +303,10 @@ pub struct OcsVerifiedReader {
     /// per genesis. Set via [`Self::with_expected_identity`].
     expected_system_package: Option<ObjectID>,
     expected_coordinator_package: Option<ObjectID>,
+    /// sui-state-direct only: proves, from a connected direct peer and with a
+    /// mirrored node's verification, an object this node's own provider
+    /// cannot (see `peer_fallback`). Set via [`Self::with_peer_fallback`].
+    peer_fallback: Option<Arc<PeerFallback>>,
 }
 
 impl OcsVerifiedReader {
@@ -320,7 +336,16 @@ impl OcsVerifiedReader {
             changeset_index: None,
             expected_system_package: None,
             expected_coordinator_package: None,
+            peer_fallback: None,
         }
+    }
+
+    /// On a direct node, fall back to `fallback` for an object this node's
+    /// own provider cannot prove. Only the direct (`cache_first`) `NotFound`
+    /// arm asks it: a mirrored node's every read is already a relayed one.
+    pub fn with_peer_fallback(mut self, fallback: Option<Arc<PeerFallback>>) -> Self {
+        self.peer_fallback = fallback;
+        self
     }
 
     /// [`check_object_identity`] plus the metric, so a node that refuses to
@@ -415,20 +440,28 @@ impl OcsVerifiedReader {
             self.observe_verify_latency("object_cache_hit", started);
             return Ok(hit);
         }
-        self.verified_object_over_network(id, started).await
+        self.verified_object_over_network(id, started, PeerWait::Never)
+            .await
     }
 
     /// The network half of [`Self::verified_object`]: pull + verify from the
     /// provider with no cache-first short-circuit (a `NotFound` still falls back
     /// to the cached snapshot on a direct node). [`Self::verified_anchor_object`]
-    /// calls this directly to force a refresh past `try_cache_hit`.
+    /// calls this directly to force a refresh past `try_cache_hit`. `wait` says
+    /// whether a direct read with nothing cached waits for the peer fallback.
     async fn verified_object_over_network(
         &self,
         id: ObjectID,
         started: Instant,
+        wait: PeerWait,
     ) -> Result<VerifiedObject, ReaderError> {
         let resp = match self.provider.verified_object(id).await {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                if let Some(fallback) = &self.peer_fallback {
+                    fallback.note_proved([id]);
+                }
+                resp
+            }
             // The network reach-back failed because the object's defining
             // transaction was pruned upstream. Serve the committee-verified
             // snapshot the pusher last folded instead of wedging: it is
@@ -440,7 +473,16 @@ impl OcsVerifiedReader {
             // verified, monotonic) anchor when the pusher is behind — strictly
             // better than the alternative, which is the executor wedging forever.
             Err(TransportError::NotFound(reason)) if self.cache_first => {
+                let fallback = self.peer_fallback.as_ref();
                 if let Some(hit) = self.cache_fallback(id) {
+                    // Served at once, as without the fallback. A snapshot at
+                    // the fullnode's current reference the provider would
+                    // have proved from, so this one is likely older: let a
+                    // peer prove the current one off this read's path (an
+                    // anchor whose newer write the pusher never folded, #1736).
+                    if let Some(fallback) = fallback {
+                        fallback.refresh_in_background(id);
+                    }
                     self.metrics
                         .cache_read_total
                         .with_label_values(&["fallback"])
@@ -453,6 +495,22 @@ impl OcsVerifiedReader {
                     );
                     self.observe_verify_latency("object_cache_fallback", started);
                     return Ok(hit);
+                }
+                // Nothing to serve. Only an anchor read waits for the peers;
+                // any other read (a bag walk's child included) fails as before
+                // while the fallback fills the cache for a later read.
+                if let Some(fallback) = fallback {
+                    match wait {
+                        PeerWait::WhenNothingCached => {
+                            if fallback.fill(id).await.is_ok()
+                                && let Some(filled) = self.cache_fallback(id)
+                            {
+                                self.observe_verify_latency("object_peer_fallback", started);
+                                return Ok(filled);
+                            }
+                        }
+                        PeerWait::Never => fallback.refresh_in_background(id),
+                    }
                 }
                 return Err(ReaderError::Transport(TransportError::NotFound(reason)));
             }
@@ -506,7 +564,9 @@ impl OcsVerifiedReader {
         // re-serve the same stale snapshot — its tripwire keys off the pusher's
         // processed head, which stays current even when one anchor update was
         // skipped). On success, stamp the refresh so subsequent reads serve cache.
-        let result = self.verified_object_over_network(id, Instant::now()).await;
+        let result = self
+            .verified_object_over_network(id, Instant::now(), PeerWait::WhenNothingCached)
+            .await;
         if result.is_ok() {
             self.anchor_refreshed_at.lock().insert(id, Instant::now());
         }
@@ -953,6 +1013,14 @@ impl OcsVerifiedReader {
                 source_checkpoint_seq: seq,
             });
         }
+        // Children this page proved are not stuck: a child the fallback was
+        // tracking (not yet indexed on an earlier walk) is forgotten, so bag
+        // children never crowd its tracking table.
+        if self.cache_first
+            && let Some(fallback) = &self.peer_fallback
+        {
+            fallback.note_proved(verified.iter().map(|child| child.object.id()));
+        }
 
         // Resolve children the provider LISTED but could not build proofs
         // for — their defining checkpoint was pruned upstream, which is
@@ -962,6 +1030,9 @@ impl OcsVerifiedReader {
         // epoch-close gate pinned the epoch). `verified_object` carries its
         // own proof verification, currency check, and the committee-verified
         // cache fallback that serves exactly these pruned-defining-tx reads.
+        // On a direct node with a peer fallback, a child with nothing cached
+        // is filled in the background (`PeerWait::Never`): the walk never
+        // waits for a peer, and a later walk serves the child from the cache.
         // Trusted-listing only: on a mirrored node the relay's skipped ids
         // are untrusted (no membership binding is possible without a proof),
         // so they stay omitted there and the existing size-vs-listed
@@ -1101,7 +1172,7 @@ impl OcsVerifiedReader {
             .map_err(|e| ReaderError::Decode(format!("DWalletCoordinator: {e}")))?;
 
         match outer.version {
-            1 | 2 => {
+            v if SINGLETON_ANCHOR_INNER_VERSIONS.contains(&v) => {
                 let child_id = derive_versioned_child_id(coordinator_id, outer.version)?;
                 let child_obj = self.verified_anchor_object(child_id).await?;
                 let child_bcs = move_object_contents(&child_obj.object)?;
@@ -1136,7 +1207,7 @@ impl OcsVerifiedReader {
             bcs::from_bytes(outer_bcs).map_err(|e| ReaderError::Decode(format!("System: {e}")))?;
 
         match outer.version {
-            1 | 2 => {
+            v if SINGLETON_ANCHOR_INNER_VERSIONS.contains(&v) => {
                 let child_id = derive_versioned_child_id(system_id, outer.version)?;
                 let child_obj = self.verified_anchor_object(child_id).await?;
                 let child_bcs = move_object_contents(&child_obj.object)?;
@@ -1324,7 +1395,11 @@ impl OcsVerifiedReader {
         Ok(())
     }
 
-    fn record_high_water(&self, id: ObjectID, version: SequenceNumber) -> Result<(), ReaderError> {
+    pub(crate) fn record_high_water(
+        &self,
+        id: ObjectID,
+        version: SequenceNumber,
+    ) -> Result<(), ReaderError> {
         let mut hw = self.high_water.write();
         if let Some(&cached) = hw.get(&id)
             && version < cached
@@ -1368,6 +1443,38 @@ fn move_object_contents(object: &Object) -> Result<&[u8], ReaderError> {
 /// Derive the dynamic-field child id for a `Field<u64, V>` whose name is
 /// `version`. Used to walk from a versioned outer wrapper (e.g.
 /// `DWalletCoordinator`) into its inner versioned data.
+/// The `version` values of the `System` / `DWalletCoordinator` outer objects
+/// whose inner this binary decodes: the version dispatch of
+/// [`OcsVerifiedReader::verified_system_inner`] and
+/// [`OcsVerifiedReader::verified_dwallet_coordinator_inner`] accepts exactly
+/// these, and [`singleton_anchor_ids`] pins the inner of each against the
+/// cache's retain window. This is the `1 | 2` arm the chain-mirror layout
+/// docs describe: both versions share one inner layout today (see
+/// `dev-docs/conventions/chain-mirror-layout.md`). A version whose inner has
+/// another layout needs its own arm, and must still be listed here.
+pub const SINGLETON_ANCHOR_INNER_VERSIONS: [u64; 2] = [1, 2];
+
+/// Every object id behind the two singleton anchors: the `System` and
+/// `DWalletCoordinator` objects, and the versioned-child inner of each for
+/// every version in [`SINGLETON_ANCHOR_INNER_VERSIONS`]. The inner ids derive
+/// deterministically from `(outer id, version)`, so the set is the same at
+/// every boot and already contains the inner a `migrate()` moves to. A direct
+/// node pins these ids in its verified cache (see
+/// `VerifiedStateCache::with_pinned_objects`).
+pub fn singleton_anchor_ids(system_id: ObjectID, coordinator_id: ObjectID) -> BTreeSet<ObjectID> {
+    [system_id, coordinator_id]
+        .into_iter()
+        .flat_map(|outer| {
+            let inners = SINGLETON_ANCHOR_INNER_VERSIONS
+                .iter()
+                .filter_map(move |version| {
+                    ika_sui_client::transport::derive_versioned_child_id(outer, *version).ok()
+                });
+            std::iter::once(outer).chain(inners)
+        })
+        .collect()
+}
+
 fn derive_versioned_child_id(parent: ObjectID, version: u64) -> Result<ObjectID, ReaderError> {
     ika_sui_client::transport::derive_versioned_child_id(parent, version)
         .map_err(ReaderError::Decode)
@@ -3730,5 +3837,25 @@ mod tests {
         reader
             .record_high_water(id, SequenceNumber::from(3u64))
             .expect("after forgetting, the previously-rejected v3 must be accepted");
+    }
+
+    /// The anchor-id set is the two outers plus the inner of every version
+    /// the dispatch decodes, each derived as the reader derives it — so it is
+    /// identical at every boot and already holds the inner a `migrate()` to
+    /// the other decodable version moves to.
+    #[test]
+    fn singleton_anchor_ids_cover_the_outers_and_every_decodable_inner() {
+        let system = ObjectID::from_single_byte(0x5A);
+        let coordinator = ObjectID::from_single_byte(0xC0);
+        let ids = singleton_anchor_ids(system, coordinator);
+        let mut expected = BTreeSet::from([system, coordinator]);
+        for outer in [system, coordinator] {
+            for version in SINGLETON_ANCHOR_INNER_VERSIONS {
+                expected.insert(derive_versioned_child_id(outer, version).unwrap());
+            }
+        }
+        assert_eq!(ids, expected);
+        assert_eq!(ids.len(), 2 + 2 * SINGLETON_ANCHOR_INNER_VERSIONS.len());
+        assert_eq!(ids, singleton_anchor_ids(system, coordinator));
     }
 }

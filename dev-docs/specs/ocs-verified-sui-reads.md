@@ -473,6 +473,74 @@ missing checkpoint, or weakens `previous_digest`, BLS or artifacts binding.
 If every available relay has pruned the successor, recovery requires a relay
 that retains it; this change does not manufacture missing verified history.
 
+**A frozen relay.** A relay whose own fullnode is dead or stuck serves empty
+pages, which read exactly like being caught up. In automatic peer mode the
+first relay that answers keeps being preferred, so one frozen relay at the
+front stopped the node's changeset index, and nothing said so: only
+`ika_ocs_changeset_last_progress_timestamp_seconds` aged, and the gap signal
+(highest seen past the contiguous head) stayed 0. Sui makes
+checkpoints continuously, so the receiver measures the frontier against time
+instead. Once it has not advanced for 30 s, the receiver asks every relay for
+the next checkpoint, at most every 30 s while the stall lasts. This is the
+same pass a known gap uses: a relay with nothing newer is demoted and passed
+over, and the first relay that serves the successor wins. The demotion lives
+in the peer order that verified reads and the committee ratchet share, so in
+automatic mode they move to that relay too. Pinned mode visits every
+configured peer in the pass. When no relay has anything newer, that is the
+answer, not a failure (`ika_ocs_changeset_successor_seeks_total{outcome}`).
+Five minutes without an advance logs one `ERROR` with the frontier, the time
+frozen and the last relay error, then one `INFO` when a relay serves a newer
+checkpoint. `ika_ocs_changeset_upstream_last_advance_timestamp_seconds` is
+stamped on every advance, and at boot on a sui-state-mirrored node, before any
+Sui I/O, so `time() -` it is the alert signal even on a node whose relays
+never served it or whose receiver was never built (an alert gates on it being
+above 0, with an uptime condition). A page with an entry that fails
+verification (a bad committee signature, an artifacts mismatch, a broken
+chain link, or an epoch the chain cannot have reached after the index head)
+passes its relay over: the relay is demoted and left out of the next pass, so
+it cannot keep winning passes with an entry this node can show is forged. An
+entry whose epoch has no committee installed here cannot be checked at all.
+It is plausible only while the index is bootstrapping (it may begin in a later
+epoch than the committee ratchet has reached) or right after the end-of-epoch
+checkpoint of the committee store's head epoch when the next committee is not
+installed yet. Since the receiver installs that committee as it folds the
+end-of-epoch checkpoint, a normal epoch boundary has no wait; one remains only
+when that install failed, or while bootstrapping. Such an entry is a wait, not
+a fault: its relay is left out of the passes until the frontier advances,
+without being demoted. The relays left out form a set, so several relays
+serving such entries cannot take turns at the front and keep the others from
+being asked: they cannot hold the receiver on those entries while another
+relay can serve, and an honest one keeps its place. When no relay outside the
+set has a page to serve, the set is cleared and every relay is asked again.
+Any other entry of an epoch without a committee claims
+an epoch the chain cannot have reached after the index head, so it is forged
+whatever signs it, and its relay is rejected. The receiver installs the next committee itself
+when it folds the end-of-epoch checkpoint that carries it (the same
+head-guarded install the committee follower uses), so the entries after it
+verify in the same page; otherwise the committee ratchet installs it. A wait
+counts no failure and logs once per epoch. Nothing about verification
+changes: every entry is still BLS- and artifacts-bound and folded only
+contiguously. A relay that is behind but still advancing is not passed over:
+the frontier then moves, slowly, and the stall measure does not see it.
+
+**A checkpoint too large to read whole.** A relay serves its changeset from
+the bounded part read (summary plus object states, which is exactly what an
+entry carries), alone in its page. A page ends before it, and the next page
+is just it. This works only up to 2 million object states per entry (about
+150 MB on the wire; Sui allows a checkpoint about 131 million) and only when
+the part read succeeds. A part read that fails, or a checkpoint past the cap,
+refuses the page with the checkpoint and the reason, counted in
+`ika_ocs_serve_changeset_part_reads_total{outcome="failed"}`. A receiver that
+needs that checkpoint then stops at it, with the reason in its logs, rather
+than at a gap it reported forever without saying why; a receiver that is
+bootstrapping begins after it, as it did when the relay fast-forwarded past
+it. A mirrored node running an older binary has no such skip: if it is
+bootstrapping exactly at a checkpoint that upgraded relays refuse, it stays
+there until the relays it reads through, or the node, upgrade. A checkpoint
+the relay already knows is too large is not read whole again. The receiver binds the entry to the summary's artifacts digest as it
+does any other, so a part-read entry gains no trust. The receiver's fold of a
+large entry holds the index's write lock while it re-derives that digest.
+
 The out-of-order queue retains at most 256 changesets. It counts each drop,
 reports contiguous head, highest verified sequence seen and queue depth,
 and warns at most once a minute per index. Last-progress Unix time changes
@@ -590,8 +658,9 @@ dropping entries are layered:
   direct cache lacks the current version (for example, the node was down when
   it was folded and the upstream pruned it), the entry remains unavailable
   until a source capable of proving that version is used. The checkpoint
-  archive is such a source, but only for checkpoints named in the archive
-  backfill list (see *Archive backfill* under the cache fast path).
+  archive is such a source, but only for checkpoints the archive backfill
+  covers: those the pusher recorded as lost, and the operator's list (see
+  *Archive backfill* under the cache fast path).
 - **Per-entry failure isolation**: the producer proves each listed child
   separately. `NotFound` skips that child (above); so does an `Encoding`
   failure — something about that one child cannot be decoded or built,
@@ -600,7 +669,226 @@ dropping entries are layered:
   `ika_ocs_dynamic_fields_walk_entries_skipped_encoding_total` and warned once
   per id per hour. Before this, one such child failed the whole page, and with
   it every walk of the collection: on mainnet a single undecodable checkpoint
-  starved the bag event pump of every session in the bag. A `Network` failure
+  starved the bag event pump of every session in the bag. A `TooLarge`
+  failure skips the child the same way, and counts in the same counter: the
+  response holding the child's defining checkpoint is over the client's
+  decode limit (128 MiB for a whole checkpoint). The gRPC client maps tonic's
+  own refusal of such a response to `TooLarge`, matched by status code and
+  tonic's message, and does not count it as a rate-limit answer from the
+  endpoint. Before it reports `TooLarge`, the direct proof provider reads
+  the checkpoint again in parts, because an inclusion proof needs only the
+  certified summary and the latest written state of each object the
+  checkpoint's transactions wrote. One read returns the summary, its
+  signature and the transaction digests. An honest checkpoint lists at most
+  about 225,000: 20,000 scheduled transactions
+  (`max_transactions_per_checkpoint`), plus up to 205,000 accumulator
+  settlement transactions (20,000 × 1,025 accumulator updates, the 1,024 of
+  `max_num_accumulator_events` plus one from gas charging, ÷ 100 per
+  settlement transaction, `max_updates_per_settlement_txn`), plus a few
+  system transactions; about 11 MiB. Then one read per transaction returns
+  only its effects. The read masks are narrow, but the endpoint's work is
+  not: Sui's `GetCheckpoint` loads the whole checkpoint's data whenever the
+  mask names `transactions` (sui-rpc-api `get_checkpoint.rs:86-105` at Sui
+  6a567fa), and `GetTransaction` loads the transaction's whole object set
+  whenever the mask names `effects` (`get_transaction.rs:83-84`,
+  `object_set.rs:16-20`). So the part reads cost the endpoint about the
+  whole read's object loading again, plus one call per transaction. Sui's executor caps each
+  transaction's estimated effects at 512 KiB, or 8 MiB for a system
+  transaction, so each part read decodes at most 16 MiB. That bound holds
+  for effects from Sui protocol version 141 on, which Sui mainnet runs:
+  before 141 the size estimate left out accumulator writes, so older effects
+  could be larger, and a read of them would fail as `TooLarge`.
+
+  The effects reads run 16 at a time, and their results are taken in
+  checkpoint order. Each result is folded into a map of the latest written
+  state of each object, as the loop of Sui's `CheckpointArtifacts::from`
+  does, and then dropped; the map goes to Sui's
+  `CheckpointArtifacts::from_object_states`. The tree built from the parts
+  is the same tree the whole read builds. A result that is an error once
+  its retries are spent stops the reads; errors are seen in checkpoint
+  order, so a failed read is reported only after the reads before it have
+  arrived. The proof is checked
+  against the certified summary as before, so the part reads add no trust in
+  the fullnode. The number of digests must equal the summary's
+  `network_total_transactions` minus the previous checkpoint's, read by the
+  summary's `previous_digest` and refused unless it hashes to that digest;
+  checkpoint 0 counts all of its own. A part read that fails as `Network` is
+  retried on its own, up to four tries with a 250 ms wait that doubles, so
+  the parts already read are kept. A checkpoint found too large is
+  remembered (up to 1,024 of them, as long as a cached tree, 300 s, counted
+  from the whole read that found it; a retry does not renew it), and its
+  whole read is not tried again.
+  Simultaneous builds of one checkpoint's tree share one set of reads.
+  Before either read's effects build the tree, the provider
+  checks that every effects is version 2 and that each object's written
+  versions strictly increase across the effects list, in order (in the part
+  read, as each result is folded). The list comes from the endpoint and is not yet checked
+  against the certified summary. A list that breaks either condition fails
+  that checkpoint as `Encoding`, so the child is skipped as above. The
+  checkpoint pusher and the mirror server's changeset page run the same
+  check before they build artifacts from a checkpoint. The pusher's archive
+  verification and fold then fail with an error. A checkpoint the fold
+  refuses stops that node's scan at it, and the scan tries it again every
+  tick. Once the cursor is more than 1,000 checkpoints behind the head, the
+  existing catch-up fast-forward jumps past it, and the objects of the
+  skipped span stay missing from the cache, as for any fast-forward. The
+  changeset page answers `internal`. A checkpoint whose fullnode read fails
+  as too large becomes a pending gap of the pusher. The pusher does not
+  read it whole from the fullnode again: a checkpoint never changes, and
+  each such read makes the fullnode load all of it. The gap goes to the
+  checkpoint archive, as a gap the fullnode refuses does. The archive read
+  has no size limit, so the pusher bounds every archive blob, for any gap
+  or lost checkpoint, with the part read's cap (`MAX_CHECKPOINT_OBJECT_STATES`,
+  below): it folds the blob's object states with the written-version check
+  and refuses the blob as soon as they pass the cap, before Sui's tree is
+  built. The folded states give the same tree as Sui's
+  `CheckpointArtifacts::from`. A gap whose archive blob is over the cap is
+  not fetched from the archive again. Like any gap still not repaired at its
+  600 s deadline, it is dropped, counted, and recorded as a lost checkpoint,
+  pinned and scheduled for the archive backfill (below), whose reads the
+  cap bounds the same way. Until a gap or a lost checkpoint is folded, an
+  object it wrote is served from the cache at the version cached before it,
+  as for any gap.
+
+  The whole read also checks, before Sui's conversion of the checkpoint's
+  object set, that every Move object's contents start with a 32-byte id.
+  BCS accepts shorter contents, and that conversion assumes the id is
+  there. A checkpoint that fails is `Encoding`. The checkpoint archive's
+  read goes through Sui's own `fetch_checkpoint` (sui-storage
+  `object_store/util.rs:514-548`), which runs that conversion before ika
+  sees the data, so the archive path does not yet refuse such objects.
+
+  A summary past checkpoint 0 that names no previous checkpoint is
+  refused. The summary is not signature-checked in the part read, so an
+  endpoint that answers wrongly can make the count check pass with any
+  count; a proof built from such an answer still fails at the consumer.
+  Such an endpoint can make the reader issue many more effects reads than
+  an ordinary checkpoint needs, with at most 16 answers of up to 16 MiB
+  held at once, and an object-state map as large as the effects it sends.
+
+  Without a cap, proving an entry of the largest honest checkpoint Sui's
+  limits allow would need this much memory (Sui 6a567fa):
+  - written object states: each user transaction's estimated effects are at
+    most 512 KiB (`max_serialized_tx_effects_size_bytes`); the estimate
+    charges 2,210 bytes fixed, 128 for each written or modified object, and
+    40 for each id-only change, and at most 2,048 ids are deleted per
+    transaction (`max_num_deleted_move_object_ids`). So one user
+    transaction writes at most 2,048 + (524,288 − 2,210 − 2,048 × 40) / 128
+    = 5,486 object states, and 20,000 of them 109,720,000. Settlement
+    writes at most one accumulator object per update, 20,500,000, plus the
+    accumulator root. The few system transactions, at most 8 MiB of
+    estimated effects each at 40 bytes per state, add at most about 1
+    million. In all, at most about 131.3 million object states;
+  - the fold's map holds each in 72 bytes plus `BTreeMap` node overhead,
+    about 120 to 165 bytes, so about 16 to 22 GB;
+  - Sui's `ModifiedObjectTree::new` then holds, while the map is still
+    alive, a 72-byte leaf per state (about 9.5 GB), a position map of about
+    41 bytes per bucket over up to 2^28 buckets (about 11 GB, briefly 16.5 GB
+    while it grows), and a Merkle tree of about two 32-byte nodes per state
+    (about 8.4 GB). The cached tree keeps the last three, about 29 GB;
+  - so the peak is about 45 to 56 GB, and a cached tree of such a
+    checkpoint keeps about 29 GB.
+  This is far above real checkpoints, whose effects are a few KiB per
+  transaction.
+
+  So the part read caps the folded object states at 32 million
+  (`MAX_CHECKPOINT_OBJECT_STATES`), checked as each result is folded and
+  before Sui's tree is built; past it the read stops with `Encoding`, and
+  the entry is skipped. The cap also bounds the pusher's archive reads
+  (above); a checkpoint read whole from the fullnode is under 128 MiB and
+  holds at most a few million states. A
+  checkpoint found over the cap is remembered (up to 1,024 of them, as long
+  as a cached tree, 300 s; a checkpoint never changes) and refused at once
+  afterwards, with the same error, before any read. The part read checks
+  that the summary it got is the one asked for before anything else, so a
+  cap refusal, and what is remembered from it, is always about the
+  checkpoint asked for. One part-read build at the cap, by the same
+  model: the map about 3.8 to 5.3 GB, the leaves about 2.3 GB, the position
+  map about 2.75 GB (2^26 buckets, briefly 4.1 GB while it grows) and the
+  Merkle nodes about 2.0 GB, so a peak of about 11 to 14 GB, and a tree of
+  about 7 GB once built.
+
+  Only one part-read build runs at a time: a build takes a permit for the
+  part read and the tree build, never for the whole read. A build that
+  succeeds keeps the permit until its tree is in the cache and the cache
+  has applied the tree's weight, evicting others past the capacity; the
+  cache applies weights only at its maintenance, so without this two built
+  trees and a third build could be held at once. A build that fails gives
+  the permit back when it ends. Each try of each part
+  read (the digest read, the previous-summary read and each effects read)
+  fails as `Network` after 60 s (`PART_READ_DEADLINE`), so it is retried
+  within its four tries and then fails the page, and the next walk tries
+  again. So one build holds the permit for at most about 4 × 60 s + 1.75 s
+  per part read, with 16 effects reads in flight at a time. A checkpoint can
+  need about 225,000 effects reads, so a part read as a whole is watched
+  too: it is abandoned when it completes no read for 5 minutes (longer than
+  any single read may take with its retries), or after 6 hours however it
+  progresses (about 225,000 reads at 16 in flight finish within that at up to
+  about 1.5 s per read). A slow fullnode that keeps completing reads is not
+  cut off before the backstop. An abandoned read gives the permit back, and
+  its checkpoint is refused at once for 10 minutes. Every part-read build, the
+  node's own included, waits at most 20 s for the permit, then fails as a
+  retriable `Network` error; a relayed request whose wait is most of its time
+  gets that answer before the relay client's 30 s deadline. Part-read builds
+  run in a task of their own: a relayed request's handler is dropped when the
+  client gives up at 30 s, and a part read tied to it used to be abandoned
+  with it, so a part read longer than that never completed over relays. Now
+  it finishes, within those bounds, and caches its tree for the next
+  request. Simultaneous requests for one checkpoint's tree, or for its
+  changeset, join the part read already running. At most 4 part reads that
+  relayed requests started run at once, waiting or reading; a relayed request
+  that would start a fifth is refused at once, and the node's own reads need
+  no such slot. Whole reads stay in the request, under the relay server's
+  inflight caps, and end with it. A checkpoint past an
+  object-state cap is remembered for the process's lifetime. The tree cache is
+  weighed by object states, 32 million in all across the cached trees,
+  about 220 bytes per state, so about 7 GB at most; trees from the whole
+  read are weighed the same way. The cache evicts the least recently used
+  trees to admit a new one (moka's LRU policy), so a tree up to the whole
+  capacity is kept and reused. moka's default policy admits an entry that
+  needs room only when it has been looked up more often than the entries it
+  would evict, which a tree just built never has: a large part-read tree was
+  dropped as soon as it was built, and every later proof against its
+  checkpoint read the parts and built the tree again. A tree the cache
+  evicts is not freed at once: moka removes it from its map but defers the
+  drop through crossbeam-epoch (moka-0.12.16 `cht/map/bucket.rs:703`). moka
+  flushes the crossbeam epoch after it initializes a value
+  (`future/cache.rs:1798-1799`) and after its maintenance
+  (`future/base_cache.rs:1460`), but a flush does not by itself free the
+  value at once: the memory comes back only when the epoch is later
+  reclaimed. Memory a validator must have free for the proof provider, as
+  an estimate: the full cache, about 7 GB, plus one part-read build at its
+  peak, about 14 GB, plus one evicted tree awaiting reclamation, about
+  7 GB, so about 28 GB, plus the whole-read builds running at the time,
+  each under about 1 GB (a whole checkpoint is under 128 MiB). The estimate
+  holds while no thread stays pinned in an older crossbeam epoch; a thread
+  that stays pinned can keep more than one evicted tree unfreed. No way is
+  known for a user alone to cause such a pin. The pusher's bounded archive
+  read is not part of this estimate: at the cap it peaks at about the same
+  11 to 14 GB as a part-read build (the fold's map, then the tree), plus the
+  checkpoint blob itself, which the cap does not bound. The pusher reads one
+  archive blob at a time, and that read can run while a part-read build
+  does.
+
+  The remaining risk: a user who builds a checkpoint above the cap makes
+  every entry defined in it unprovable by the part read, so the sessions it
+  defines wait, and the version 7 epoch switch waits with them, until an
+  operator acts. Reaching the cap takes about 4,900 to 5,800 maximal
+  transactions in one consensus commit: 32 million ÷ 5,486 object states
+  per user transaction, or ÷ 6,511 when each also emits 1,025 accumulator
+  updates that settlement writes. Estimated cost, at Sui 6a567fa's gas
+  schedule: computation is at most `max_gas_computation_bucket` (5,000,000)
+  gas units per transaction, so at most 5,000,000 × the reference gas price;
+  at mainnet's reference gas price of 100 MIST (read on 11 November 2026 at
+  Sui epoch 1308; it can change every epoch) that is at most 0.5 SUI per
+  transaction, about 2,450 to 2,900 SUI for 4,900 to 5,800 transactions. Each created object deposits
+  about 0.00076 SUI of storage (about 100 bytes × 100 units × 76 MIST), so
+  2,048 per transaction deposit about 1.6 SUI, about 7,600 to 9,100 SUI in
+  all, 99% refunded on deletion. The 2,048 deleted ids per transaction must
+  be wrapped first by earlier transactions, which costs about as much
+  again. The computation actually charged for such a transaction is
+  estimated, not measured; it may be well under the cap. The hardest part
+  is landing about 5,000 such transactions in one consensus commit. A `Network` failure
   still fails the page, because it is a property of the source, not of the
   child, and the consumer must back off rather than act on a page that
   silently lost its entries.
@@ -617,7 +905,10 @@ The relay exposes verified-read RPCs (`VerifiedObject`,
 `BatchVerifiedObjects`, `VerifiedDynamicFieldsPage`), the `ChangesetPage` currency
 stream (paged `from_seq`+`limit`; see *Freshness and rollback protection*),
 and committee-ratchet plumbing (checkpoint summary/full/by-digest,
-`LastCheckpointOfEpoch`, `get_current_epoch`). It serves **reads only** — there is no
+`LastCheckpointOfEpoch`, `get_current_epoch`). Direct nodes read from one
+another over the same surface, unchanged, when one cannot prove an object
+itself, and verify each answer as a mirrored node does (see *The peer
+fallback* under the cache fast path). It serves **reads only** — there is no
 `SubmitTransaction`: writes are notifier-gated and the notifier always uses a
 direct uplink, so no node submits through the relay (a submit-via-relay surface
 would only be an unverified-effects + amplification hazard). Every served read
@@ -921,6 +1212,42 @@ advance that cursor, so operators must inspect fetch failures, cache gaps
 and verified-read failures independently. None of these diagnostics change
 watermark admission or authorize state.
 
+**A frozen own fullnode.** Neither lag gauge can see the node's own fullnode
+stop. A failed probe ends the tick before they are written, so they keep their
+last healthy values, and a fullnode that answers but has stopped syncing is
+measured against its own frozen watermark, so the lag reads about 0. One
+testnet validator sat three Ika epochs behind for more than two days with
+`ika_ocs_pusher_stalled` at 0 and the lag at 1; the per-tick failure warn and
+the frozen `ika_ocs_pusher_last_progress_timestamp_seconds` were the only
+traces, and neither said why. The folder therefore records every probe before
+acting on it. A failure, including a probe past its 60 s deadline, counts in
+`ika_ocs_pusher_watermark_probe_failures_total`. An answer above both the
+previous answer and the scan cursor is an advance and stamps
+`ika_ocs_pusher_upstream_last_advance_timestamp_seconds`, so two stuck
+load-balanced backends answering in turn, or a fullnode climbing back up below
+the cursor, do not count. The gauge measures what the fullnode reports, not
+what the node has folded. On `sui-state-direct` it is stamped at boot, before
+any Sui I/O, so a pusher that is never built (its first probe, under the same
+deadline, keeps failing, or the boot stops before it) ages from boot; it is 0
+where no pusher runs. An alert therefore gates on the gauge being above 0 (it
+is from boot on, on exactly the direct nodes) rather than on
+`ika_ocs_role_info`, which is set only after the connector stack's
+chain-identifier probe, a probe with no deadline; and it needs an uptime
+condition, since the gauge ages from boot. Sui certifies several
+checkpoints a second, so five minutes without an advance means the pusher is
+getting nothing new from the fullnode. The folder logs that once at `ERROR`
+(cursor, last watermark seen, time frozen, why nothing advanced, and how long
+the current tick has run) and once at `INFO` when the watermark advances again.
+Why nothing advanced is a read in the current tick that has not returned when
+the tick has run for the whole stretch, otherwise the last probe's error, or
+answers at or below the cursor. A
+timer in the pusher's loop runs the check every 10 s while a tick runs, so a
+tick held by a checkpoint fetch, a gap retry or a committee capture that never
+returns cannot hold the report back. The report's state is exposed to other
+components (`IkaCheckpointPusher::upstream_frozen`), set and cleared exactly
+where the report flips. Apart from the probe deadline, nothing about admission,
+scanning or serving changes.
+
 The folder logs the watermark refusal as the stall reason once per stretch,
 then logs recovery. The reader logs refusals at most once per minute across
 all reads and refusal stretches. Both counters still count every refusal.
@@ -1055,47 +1382,125 @@ root the committee never signed and is refused
 (`verify_archive_checkpoint` in `push_worker.rs`). The archive is thus
 an availability source, never a trust source; repairs are counted by
 `ika_ocs_pusher_gap_archive_repairs_total`. Only a gap that BOTH sources
-fail to serve until the generous retry deadline is dropped, with a loud
-warn and `ika_ocs_pusher_gap_dropped_total` (alert on any increase — each
-drop is a potential wedged epoch); gaps inside a far-behind
-fast-forward's sacrificed span go with it (counted in the same metric).
-The end-of-epoch retained store is written only after the fold's
-committee verification passes (`fold_checkpoint` verifies before
+fail to serve until the generous retry deadline is dropped from the gap
+retries, with a loud warn and `ika_ocs_pusher_gap_dropped_total` (alert on
+any increase — each drop is a potential wedged epoch). A gap that keeps
+failing to *fold* is dropped at the same deadline, and a far-behind
+fast-forward drops every pending gap (they all sit below the old cursor,
+in the span the scan did reach; counted in the same metric). A dropped gap
+is no longer forgotten: each is **recorded as a lost checkpoint** and
+handed to the archive backfill (next paragraph), which keeps re-folding it
+across restarts. The end-of-epoch retained store is written only after the
+fold's committee verification passes (`fold_checkpoint` verifies before
 `persist_end_of_epoch`), so no source — fullnode or archive — can
 overwrite a genuine retained entry with an unverified blob.
-Gaps are in-memory only — after a restart the on-chain
-uncompleted-session re-pull is the backstop.
+Pending gaps themselves are in-memory only, and the scan cursor is already
+persisted past them — a restart inside a gap's retry window loses it, and
+the on-chain uncompleted-session re-pull is the backstop. The exception is a
+gap that exists but this binary cannot read — it fails to decode or to fold:
+its lost-checkpoint record is written on the *first* such failure (next
+paragraph), so a restart before the deadline backfills it instead of losing
+it.
 
 **Archive backfill (checkpoints lost for good).** A checkpoint can also be
-lost after its fetch succeeded: the fold failed (on mainnet, checkpoint
-`342064089` held a transaction whose `TransactionExpiration` encoding the
-deployed binary could not decode, so the fold failed every tick until the
-gap was dropped), and the fullnode then pruned it. The pending gap is gone
+lost although the fullnode served it, because this binary could not read it.
+On mainnet, checkpoint `342064089` held a transaction whose
+`TransactionExpiration` variant (`Validity`) the deployed binary could not
+decode. Decoding happens inside the full-checkpoint fetch
+(`get_full_checkpoint` turns the conversion failure into
+`TransportError::Encoding`), so every retry failed at the *fetch*, never
+reaching the fold, until the gap was dropped at its deadline as never
+materialized; the fullnode then pruned it. A checkpoint that decodes but
+fails to fold is lost the same way. The pending gap is gone
 (in-memory, ten minutes), the proof provider can rebuild proofs only from the
 fullnode or this cache, and the uncompleted-session re-pull reads the bag
 through the same verified path — so an entry whose only proof rode that
 checkpoint is permanently invisible, on this node and on every mirrored peer
 it relays to. On mainnet that entry was the epoch's network encryption key
-reconfiguration request, without which the epoch cannot close.
+reconfiguration request, without which the epoch cannot close. A binary
+that can decode the checkpoint fixes nothing by itself: by then the node no
+longer knows the checkpoint was lost.
 
-A direct node therefore re-folds a list of checkpoints from the archive at
-startup (`IkaCheckpointPusher::with_archive_backfill`): the binary's built-in
-list for the chain (`builtin_sui_checkpoint_archive_backfill` — mainnet
-`[342064086, 342064089]`; the first holds the System object's last write
-before the stall, which the pre-consensus System read needs) merged with the
-operator's
-`sui-checkpoint-archive-backfill` config list. Rules:
+A direct node therefore re-folds checkpoints from the archive
+(`IkaCheckpointPusher::with_archive_backfill`), from two sources:
+
+- **Recorded lost checkpoints** (automatic). Every checkpoint the pusher
+  gives up on — a gap dropped at the retry deadline, whether it never
+  materialized (including one that failed to decode every time, the
+  `342064089` shape) or kept failing to fold, and every pending gap a
+  far-behind fast-forward sacrifices — is recorded in the perpetual
+  `sui_pusher_lost_checkpoints` table (`LostCheckpoint`), pinned (below) and
+  scheduled at once (the scan has passed it). Every boot schedules every
+  record again, so a later binary that can fold what this one could not
+  recovers it with no list in the release and no operator action. The span a
+  fast-forward jumps over is *not* recorded: it was never fetched, it is
+  unbounded, and sacrificing it is that path's purpose. Nothing is recorded
+  on a node with no archive, which could never re-fold it. A gap the
+  fullnode answered as too large to read whole is recorded like any other:
+  the backfill's archive read is bounded by the object-state cap (per-entry
+  failure isolation, above). A blob over the cap is refused before its tree
+  is built, counted in `ika_ocs_pusher_backfill_failures_total` as
+  `over_state_cap` (not `verification`: an honest checkpoint that large is
+  refused the same way every time), and retried at the backoff; the record
+  stays, so objects it wrote keep their earlier cached versions until their
+  next mutation or a binary with a larger cap folds it.
+- **Recorded on the first decode or fold failure.** A pending gap that
+  exists but this binary cannot read is recorded and pinned on its *first*
+  such failure, not at the deadline: the gap is held only in memory behind a
+  persisted cursor, and operators restart and upgrade nodes exactly while
+  such a failure is live. The triggers: the fullnode's copy fails to
+  *decode* (`get_full_checkpoint` fails with `TransportError::Encoding` —
+  the `342064089` shape; recorded at the scan's first fetch, else at the
+  first retry), the fullnode's copy fails to *fold*, or the archive serves a
+  blob that passes the archive verification and still fails to fold. Every
+  other fetch failure — NotFound, a network error, a timeout, a rate limit —
+  keeps the deadline-only rule, so a slow or pruning fullnode writes no
+  records; so does an archive blob that fails verification. The record is
+  *not* scheduled in that process — the live gap retry stays the only path
+  for the seq, so nothing races it. The deadline schedules it as above; a
+  restart before the deadline leaves the record for the next boot, which
+  pins and schedules it like any other. A gap repaired before its deadline —
+  a later fullnode fold, or an archive repair — deletes the record and
+  releases the pin (unless the operator's list pins the seq): it folded as
+  gaps always have, and the singleton anchors are pinned by id anyway, so a
+  transient failure (`MissingCommittee` at every Sui epoch boundary) leaves
+  nothing behind. Below the cap only: at the cap the early record is skipped
+  quietly and the deadline counts the overflow if the gap is lost. Early
+  recording does not make the cap any worse than deadline recording for a
+  deterministic failure — a binary that cannot decode a new type fails on
+  every checkpoint carrying it, so the early records are exactly the ones
+  the deadline would write, only sooner, the cap fills no faster, and the
+  same losses overflow. Only a transient failure holds a slot it later gives
+  back, for at most the ten-minute retry window. A gap the fullnode never
+  serves keeps the deadline-only record, and so does one whose only copy is
+  an archive blob this binary cannot decode: the object-store reader retries
+  a decode failure internally for 60 s, longer than the gap repair's 5 s
+  archive timeout, so it surfaces as a timeout.
+- **The operator's `sui-checkpoint-archive-backfill` config list**, for a
+  checkpoint the node lost without recording it (an older binary, a pending
+  gap the fullnode never served that was lost to a restart) and whose objects
+  no connected direct peer can prove either (see *The peer fallback* below).
+  (v1.4.2–v1.4.4
+  carried a built-in mainnet list, `[342064086, 342064089]`, for the
+  epoch-463 stall; the second is the checkpoint above, the first held the
+  System object's last write before the stall — see *The singleton anchors
+  are never swept*. Both shapes now heal without a list.)
+
+Rules:
 
 - The scan cursor never moves. A listed seq above the cursor is left to the
   scan; a listed seq with any snapshot already in the cache is skipped
-  (folded earlier, and pinned — below). Mirrored nodes and nodes with no
-  archive skip the backfill with an info log.
+  (folded earlier, and pinned — below). Mirrored nodes (no pusher) and nodes
+  with no archive skip the backfill with an info log.
 - The fetch runs in its own task, bounded at 90 s — above the object-store
   reader's internal 60 s retry of every non-NotFound error, including blobs
   it cannot decode, so such a blob surfaces as its error rather than as a
-  timeout — and never holds back the scan. Every failure is retried with
-  doubling backoff from 5 s, capped at 10 minutes, until the checkpoint
-  settles; nothing is dropped.
+  timeout — and never holds back the scan. At most four fetches are in
+  flight; a due checkpoint beyond that waits for a slot, so a burst of
+  records rolls through the archive instead of hitting it at once. Every
+  failure is retried with doubling backoff from 5 s, capped at 10 minutes,
+  until the checkpoint settles. The one exception is below: a recorded
+  checkpoint the archive no longer holds.
 - Verification is the archive-gap verification unchanged
   (`verify_archive_checkpoint`: sequence binding, committee BLS, artifacts
   digest over the whole object set), then the fold-time verification inside
@@ -1124,11 +1529,148 @@ server, where it passes the peer's own committee, inclusion, membership and
 currency checks — an anchor this old is below any changeset index window,
 so currency reads `Unknown` and accepts).
 
-The public archive keeps ordinary checkpoints about 30 days, so a built-in
-entry must be removed by a later release once it has done its job; a node
-that never backfilled the entry and boots after the archive expired it
-keeps retrying at the 10-minute cap and reports
-`ika_ocs_pusher_backfill_pending` > 0.
+**Lifecycle of a record.** A record is `Pending` until its backfill
+settles, then `Settled`. It is deleted — and its pin released — only when
+no snapshot from its checkpoint is left in the cache: at once when the
+backfill settles with nothing to fold (or every object it would keep is
+already cached at a newer checkpoint), and otherwise by a collection pass
+(once a minute, one pass over the cache) after every snapshot it folded has
+been superseded by a newer version. It is never deleted on the fold alone —
+the next boot would not pin it, and the first sweep would drop exactly what
+was recovered — and a `Pending` record is never collected, however few
+snapshots it has, since it has not folded yet — except a record written on
+a gap's first decode or fold failure, which is deleted when that gap is
+repaired before its deadline (above). At boot, a `Settled` record
+with no snapshot left goes back to `Pending` and is backfilled again rather
+than collected: the boot cannot tell a superseded snapshot from one a binary
+without the pin (a rollback) evicted; the backfill folds the latter again
+and settles the former with nothing to fold.
+
+**Bounds.** At most 1024 records exist at once. A pruned-at-head window
+followed by a fast-forward can give up on thousands of checkpoints at
+mainnet rates, but most carry no Ika object and are collected on their
+first successful backfill, so the cap binds only when the archive cannot
+serve them either. A loss past the cap is not recorded, warns (once per
+stretch at the cap) and counts in
+`ika_ocs_pusher_lost_checkpoints_overflow_total`.
+
+**Giving up.** The public archive keeps ordinary checkpoints about 30 days.
+A recorded checkpoint the archive answers NotFound for keeps being retried
+for 24 hours from the first NotFound (a persisted clock, reset whenever the
+archive serves the blob — so restarts neither reset nor speed it up); the
+next NotFound after that abandons it: the record is deleted and the pin
+released, with a warn and `ika_ocs_pusher_backfill_outcomes_total{outcome="abandoned"}`
+(alert on any increase — the objects only that checkpoint wrote stay
+missing until their next mutation). The public stores ingest a checkpoint
+within minutes, so a NotFound that lasts a day means expiry, not ingestion
+lag. Every other failure keeps retrying — a blob this binary cannot decode
+or verify is exactly what a later binary may fold. Operator entries never
+give up: an entry must be removed from the config once it has done its
+job, and a node that never backfilled it and boots after the archive
+expired it keeps retrying at the 10-minute cap and reports
+`ika_ocs_pusher_backfill_pending` above zero.
+
+**The peer fallback (a node that never saw the loss).** The records cover a
+checkpoint this node saw and failed on. A node that never saw the loss has
+none: a new operator, a wiped and resynced database, a node that
+fast-forwarded past the span. In the epoch-463 incident such nodes hung at
+the `verified_system_inner` boot barrier until an operator listed the `System`
+object's defining checkpoint (`342064086`) by hand. A direct peer whose cache
+still holds a snapshot of that object at the current reference can prove it —
+its proof provider serves from that snapshot — so a direct node reads it from
+one, the way a mirrored node reads everything
+(`sui_connector/peer_fallback.rs`). A peer on a binary that pins the anchors'
+snapshots keeps them; a peer on an older binary (v1.4.x does not pin them)
+only while its cache still holds the snapshot.
+
+- **When.** One trigger: the direct reader's `NotFound` arm on a
+  single-object read — `verified_object` (which the bag walk also uses for the
+  children it could not prove) and the singleton anchor reads. Batch reads and
+  relay requests this node serves never fall back. The provider answers
+  `NotFound` when the fullnode pruned the defining checkpoint and
+  `recover_pruned_proof` found no snapshot at the exact reference, but also,
+  for a few seconds, for a just-written object whose transaction the fullnode
+  has not indexed yet. So peers are asked only for an object that is *stuck*:
+  its own provider has answered `NotFound` for it for 20 s with no read
+  proving it in between — a single read, or a bag page proving it as a child
+  (a 60 s gap without a `NotFound` starts the clock over).
+- **Never in a read's way.** With a cached snapshot (older than the
+  fullnode's current reference, or the provider would have proved it), the
+  reader serves it at once, as before, and the fallback fetches the current
+  version in the background. With nothing cached, a non-anchor read — a bag
+  walk's child included — fails at once as before while the fallback fills
+  the cache in the background, so a later read is a cache hit. Only an anchor
+  read with nothing cached (the boot barrier, which retries until it
+  succeeds) waits for the attempt, at most 15 s: the deadline covers the whole
+  attempt, this node's own fullnode lookup included.
+- **Boot latency.** On a fresh node that needs the fallback for an anchor,
+  the barrier's read is answered at the executor's first retry at least 20 s
+  after the anchor's first `NotFound`: about 31 s with its backoff (1, 2, 4,
+  8, 16, then 30 s). The anchors are read one after another, and the `System`
+  inner only once the outer is served, so it comes at about 61 s; the
+  `DWalletCoordinator` pair, if it needs the fallback too, about a minute
+  later. Asking also waits for the pusher's first observed advance of this
+  node's fullnode (below).
+- **Over what.** The existing relay surface, unchanged: `verified_object`
+  through `SuiMirrorProofProvider`, one connected peer at a time
+  (`SuiMirrorPeers::scoped`), so a peer whose answer fails a check never hides
+  one whose answer passes. A mirrored node or an unknown route answers anemo's
+  route miss, a "don't know".
+- **Verification.** Each answer goes through an `OcsVerifiedReader` configured
+  as a mirrored node configures its own (relay provider, `cache_first` off),
+  so it passes the code a mirrored node runs on a relayed object
+  (`verify_response`): the id binding, the committee BLS signature of the
+  summary against this node's `CommitteeStore`, the artifacts-digest binding of
+  the tree root, and the Merkle inclusion of the object's full reference. The
+  rest of `verify_response` does nothing in that reader: it has no freshness
+  bound (direct reads have none either), its high-water starts empty, and
+  `check_currency` has no changeset index to consult, as on every direct read.
+- **Currency.** A mirrored node proves currency from its changeset index and
+  gets no verdict (`Unknown`, accepted) for an anchor below that index's
+  window. A direct node keeps no changeset index — its currency source is its
+  own fullnode, for every read it serves: the cache folds that fullnode's
+  checkpoints, the provider proves the object it reports, and
+  `recover_pruned_proof` and the archive backfill reuse a snapshot only at its
+  exact current reference. The fallback applies the same rule: a peer's
+  object is accepted only if its reference equals the one this node's
+  fullnode reports now, else `NotCurrent`. An older version (a rollback), a
+  newer one the fullnode has not reached, and a deleted object (the fullnode
+  reports none, so no peer is asked) are all refused, whatever the proof
+  says. The check has no window, so it also refuses the rollback of an anchor
+  older than any changeset retention — the very population the fallback
+  serves — and it trusts the fullnode for nothing a direct node does not
+  already trust it for.
+- **A live fullnode first.** That currency check is only as current as the
+  fullnode. The fallback asks peers only once the checkpoint pusher has seen
+  this node's fullnode advance at least once since the process started
+  (`IkaCheckpointPusher::upstream_advanced`), and not while it reports it
+  frozen (`IkaCheckpointPusher::upstream_frozen`: no advance for five minutes,
+  see the frozen-upstream signal). The frozen report needs those five minutes
+  to speak, so on its own it would let a fullnode that was already stuck at
+  start through until then; requiring an advance closes that window. Until the
+  pusher is built and its state attached, nobody is asked.
+- **Afterwards.** An accepted answer is written into this node's verified
+  cache like any network-verified read (in memory; the pusher's folds
+  supersede it). The direct reader serves it from there under its own
+  high-water, so never below a version it already served. The node's proof
+  provider serves relay requests from the same cache, so the node now also
+  serves that peer-originated snapshot — verified, at its own fullnode's exact
+  current reference — onward to its peers through `recover_pruned_proof`.
+- **Bounds.** Two attempts at once for the reads that wait and two for the
+  background ones; one attempt per object at a time; at most 16 peers per
+  attempt, in random order, 5 s each and 15 s for the whole attempt (this
+  node's fullnode lookup included); no new attempt for an object within 30 s
+  of one that failed; at most 1024 objects tracked, and while that many are
+  (after forgetting idle ones) a new object a read does not wait for is not
+  tried. A read that waits is exempt: only the singleton anchors read that
+  way, so a table full of bag children never keeps the boot barrier from its
+  fallback.
+- **What it does not cover.** No connected direct peer can prove the object
+  at the fullnode's current reference: every peer lost the checkpoint too (a
+  fleet-wide undecodable checkpoint) or none still holds a snapshot of it
+  (the singleton anchors are kept by id on binaries that pin them; other
+  objects only while a record pins them). The fallback result is not
+  persisted, so a restart falls back once more.
 
 The two **singleton anchors** — the `System` and `DWalletCoordinator`
 inner objects (and their versioned-child inners) — are served from the
@@ -1143,7 +1685,9 @@ processed head lags the live head past the tripwire bound, and a
 per-tick reach-back (each anchor read is the outer wrapper plus its
 versioned-child inner — several fullnode round-trips) slows the pusher
 further and latches the tripwire, a self-reinforcing loop that collapses
-dwallet throughput. **The TTL bound is essential, not merely an
+dwallet throughput. Their current snapshot is also never evicted by the
+cache's retain sweep, whatever its age (see *The singleton anchors are
+never swept*). **The TTL bound is essential, not merely an
 optimization knob:** a rare singleton like the `System` inner is updated
 only at epoch boundaries, so if the pusher *misses* its update (the
 defining checkpoint pruned before the lagging pusher folds it; the
@@ -1219,28 +1763,72 @@ thing to keep consistent.
 A backfilled checkpoint is typically far older than the retain window
 (mainnet `342064089` was ~600k checkpoints behind the head when it was needed,
 against a 432k default window), so the next sweep would drop exactly the
-snapshot the backfill exists to provide. On a direct node the cache is built
-with the backfill list as its pinned set
-(`VerifiedStateCache::with_pinned_checkpoints`), and the sweep keeps every
-snapshot whose source checkpoint is in it.
+snapshot the backfill exists to provide. On a direct node the cache's pinned
+set is the backfill set — the operator's list plus every recorded lost
+checkpoint — and the sweep keeps every snapshot whose source checkpoint is
+in it.
 
 - **What is pinned** is a snapshot, not an object id: absorbing a newer
   version of the object replaces the snapshot, whose source is then the newer
   checkpoint, so the object follows the window again.
-- **Restarts**: nothing pin-specific is persisted. The set is re-applied from
-  configuration when the cache is built — before the pusher's first absorb,
-  which is what runs the first sweep after a boot — and it matches persisted
-  snapshots by their stored source checkpoint. A seq leaving the list (removed
-  from the config, or from the built-in list by a later binary) releases its
-  snapshots to the next sweep.
+- **Restarts**: the cache persists nothing pin-specific; what persists is the
+  lost-checkpoint record. The connector stack builds the cache with the config
+  list and every record as its pinned set
+  (`VerifiedStateCache::with_pinned_checkpoints`) — before the first absorb,
+  which is what runs the first sweep after a boot — and the set matches
+  persisted snapshots by their stored source checkpoint. A seq removed from
+  the config releases its snapshots to the next sweep.
+- **Runtime**: the pusher pins a checkpoint the moment it records it
+  (`pin_checkpoint`), before its backfill can fold anything, and unpins it
+  when it deletes the record (`unpin_checkpoint`) — once no snapshot from it
+  is left, so the unpin releases nothing current, or when the gap it was
+  recorded for on a decode or fold failure is repaired before its deadline,
+  whose snapshots are as fresh as the scan's and age with the window like
+  them (an operator-listed seq stays pinned either way).
 - **Deletion**: the cache has no tombstones, so a pinned object deleted or
-  wrapped on chain keeps its snapshot until its seq leaves the list —
-  bounded by the Ika objects of the listed checkpoints. It is not served as
+  wrapped on chain keeps its snapshot while its seq stays pinned — bounded
+  by the Ika objects of the pinned checkpoints. It is not served as
   a live bag entry: direct bag walks list children from the node's own
   fullnode, and the provider reuses a snapshot only when the fullnode reports
   the identical current reference. A direct cache-first read of that exact
   id would still return it — the exposure every deleted object already has
   until the window would prune it.
+
+### The singleton anchors are never swept
+
+The retain window measures a snapshot's age by its source checkpoint, which
+for a rarely-written object says nothing about whether it is current. The
+`System` inner is written only by the transactions that touch it, so when an
+epoch stalls it can go unwritten for longer than the window: on mainnet
+during the epoch-463 stall its only snapshot (checkpoint `342064086`) aged
+past the 432k window and the sweep evicted it while it was still the latest
+version, and direct nodes then hung at startup on the pre-consensus `System`
+read (`verified_system_inner still failing`).
+
+On a direct node the sweep therefore keeps the snapshot of every singleton
+anchor id regardless of age (`VerifiedStateCache::with_pinned_objects`): the
+`System` and `DWalletCoordinator` objects, and the versioned-child inner of
+each for every inner version the reader's version dispatch decodes
+(`verified_reader::singleton_anchor_ids`, over
+`SINGLETON_ANCHOR_INNER_VERSIONS`).
+
+- **Exactly the latest.** The cache holds one snapshot per id, so pinning by
+  id keeps the current snapshot and nothing else; a newer version replaces
+  it. The anchors are rewritten at every epoch boundary, so storage does not
+  grow.
+- **Before the first sweep, and across restarts.** The ids derive
+  deterministically from the configured `System` / `DWalletCoordinator`
+  object ids (compiled in on mainnet and testnet) and `(outer id, version)`,
+  so the connector stack computes the same set at every boot and applies it
+  when it builds the cache, before the first absorb. Nothing is persisted.
+- **Across an inner upgrade.** `migrate()` moves the inner to the dynamic
+  field of the new version — a new object id. The set already covers every
+  version the reader decodes, and the dispatch and the pin read the same
+  constant, so a binary that learns a new version pins its inner too. The
+  retired inner is deleted on chain and keeps its last snapshot: one object
+  per anchor and retired version.
+- Mirrored nodes do not pin anchors; their cache is a read-through memo and
+  their anchor reads rest on the changeset currency gate and the TTL re-read.
 
 ### A direct node serves the ratchet from its own retained store
 
@@ -1479,7 +2067,8 @@ because the bytes came from a peer's disk rather than its fullnode.
     right. Nothing authenticates shape at runtime.
   - Related, still open: the version dispatch (`match wrapper.version { 1
     | 2 => .. }`, in `ika-sui-client/src/lib.rs` and
-    `verified_reader.rs`) asserts that chain versions 1 and 2 share one
+    `verified_reader.rs`, where the arm reads `SINGLETON_ANCHOR_INNER_VERSIONS`)
+    asserts that chain versions 1 and 2 share one
     layout. True today, and now pinned by the `const VERSION` value in
     `scripts/chain-mirror-layout.txt` so the next bump fails the build —
     but the arm is not split, because the two versions really do share a
@@ -1529,14 +2118,41 @@ id, checkpoint digest, peer identity, raw error, or proof material.
 
 The archive backfill exports `ika_ocs_pusher_backfill_outcomes_total{outcome}`
 (per attempt `fetched` / `verified` / `failed`; per settled checkpoint
-`folded` / `already_cached` / `nothing_to_fold`),
+`folded` / `already_cached` / `nothing_to_fold` / `abandoned`),
 `ika_ocs_pusher_backfill_failures_total{reason}` (`archive_not_found`,
 `archive_fetch`, `archive_timeout`, `missing_committee`, `verification`,
-`currency_lookup`) and the gauge `ika_ocs_pusher_backfill_pending` — the
-alert target: non-zero for long means the node still lacks objects it was
-told it needs. Any `verification` failure means the archive served a blob that
-does not verify and is also logged as security-critical. A dynamic-field child
-skipped for an encoding error counts in
+`over_state_cap`, `currency_lookup`) and the gauge `ika_ocs_pusher_backfill_pending` — the
+alert target: non-zero for long means the node still lacks objects it
+needs. The lost-checkpoint record exports the gauge
+`ika_ocs_pusher_lost_checkpoints` (records held: pending, or settled and
+still pinned — including a gap still retried live that has failed to decode
+or fold)
+and `ika_ocs_pusher_lost_checkpoints_overflow_total`; alert on
+any increase of the overflow counter or of `{outcome="abandoned"}` — each is
+a cache gap the backfill will not repair. Any `verification` failure means the archive served a blob that
+does not verify and is also logged as security-critical.
+
+The peer fallback exports `ika_ocs_direct_peer_fallback_total{outcome}`,
+absent until its first event: one count per attempt by how it ended
+(`served`, `not_current`, `unverified`, `unavailable`, `not_live`,
+`fullnode_error`, `timed_out` — this node's own fullnode did not answer within
+the attempt deadline), and one per read that was due an attempt but did not
+get one (`skipped_frozen`, `skipped_unconfirmed` — the fullnode has not been
+seen advancing since start —, `skipped_no_network`, `skipped_retry_wait`,
+`skipped_busy`, `skipped_tracked_full`). The `skipped_*` labels count reads,
+not attempts — a bag walk re-reads a child every few milliseconds — so alert
+on the attempt outcomes. A read of an object that is not yet stuck, or whose
+attempt is running, counts nothing. The per-peer readers and
+relay clients report into metrics of their own that nothing exports, so a
+peer's answer moves none of the node's relay or verification metrics
+(`ika_ocs_proof_verify_*`, `ika_ocs_last_successful_relay_timestamp_seconds`,
+`ika_ocs_relay_peer_failover_total`). Each attempt logs one line: INFO when
+served, WARN when every answer was refused, debug otherwise; per-peer detail is
+at debug. A rising `unavailable` while the reader keeps failing means no
+connected direct peer can prove the object: the operator-list fallback still
+applies. Any `not_current` or `unverified` means a peer served an answer this
+node refused. A dynamic-field child
+skipped for an encoding error or a too-large defining checkpoint counts in
 `ika_ocs_dynamic_fields_walk_entries_skipped_encoding_total`.
 
 Code anchors: `crates/ika-core/src/sui_connector/` — `verified_reader.rs`

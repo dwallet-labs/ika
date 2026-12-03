@@ -10,6 +10,7 @@
 //!   `-1` when this node runs no ratchet at all.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prometheus::{
     Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
@@ -61,10 +62,42 @@ pub struct OcsMetrics {
 
     pub pusher_lag_checkpoints: IntGauge,
     pub pusher_last_progress_timestamp_seconds: IntGauge,
+    /// Unix time the sui-state-direct pusher last saw its own fullnode report
+    /// a checkpoint watermark above both its previous report and the scan
+    /// cursor. It measures the fullnode's reported watermark, sampled once per
+    /// pusher tick, not what the node has folded. On a sui-state-direct node
+    /// it is stamped at boot and again when the pusher is built if it was
+    /// not, so it ages from boot even when the pusher never starts; 0 on a
+    /// node that runs no pusher. Left alone by a failed probe and by an answer
+    /// that does not advance, so `time() - this` keeps growing while the
+    /// fullnode is unreachable, hung or no longer syncing, the cases where the
+    /// lag gauges keep reading healthy. A tick held by slow checkpoint fetches
+    /// ages it too.
+    pub pusher_upstream_last_advance_timestamp_seconds: IntGauge,
+    /// Pusher watermark probes that failed or passed their deadline (one per
+    /// tick while the node's own fullnode does not answer).
+    pub pusher_watermark_probe_failures_total: IntCounter,
     pub changeset_contiguous_head: IntGauge,
     pub changeset_highest_seen: IntGauge,
     pub changeset_pending_depth: IntGauge,
     pub changeset_last_progress_timestamp_seconds: IntGauge,
+    /// Unix time a relay last served this node a Sui checkpoint past its
+    /// changeset frontier. On a sui-state-mirrored node it is stamped at boot,
+    /// before any Sui I/O, and stays so until the first advance; 0 on a node
+    /// that runs no receiver (sui-state-direct).
+    /// Unlike `changeset_last_progress_timestamp_seconds`, which stays 0 until
+    /// the first advance, it ages from boot, so a node whose relays never
+    /// served it anything, or whose receiver was never built, reads frozen
+    /// too. Sui makes checkpoints
+    /// continuously, so `time() - this` past a few minutes means no relay this
+    /// node can reach is advancing.
+    pub changeset_upstream_last_advance_timestamp_seconds: IntGauge,
+    /// Passes in which the changeset receiver, its frontier stalled, asked
+    /// every relay for the next checkpoint instead of only the one it prefers,
+    /// by outcome: `advanced` (a relay served it, and the relays that had
+    /// nothing newer were demoted), `none` (no relay had anything newer) or
+    /// `failed` (the pass failed).
+    pub changeset_successor_seeks_total: IntCounterVec, // labels: ["outcome"]
     pub changeset_dropped_total: IntCounter,
     pub changeset_fetch_failures_total: IntCounter,
     pub changeset_gap_total: IntCounter,
@@ -102,18 +135,47 @@ pub struct OcsMetrics {
     /// verification), `failed` (see `pusher_backfill_failures_total`). Per
     /// checkpoint, once settled: `folded`, `already_cached` (every current
     /// object was cached already, including a checkpoint skipped at startup for
-    /// that reason) or `nothing_to_fold` (no Ika object of it is still
-    /// current).
+    /// that reason), `nothing_to_fold` (no Ika object of it is still current)
+    /// or `abandoned` (a recorded lost checkpoint the archive kept answering
+    /// NotFound for past the give-up window — its objects stay missing; alert
+    /// on any increase).
     pub pusher_backfill_outcomes_total: IntCounterVec, // labels: ["outcome"]
     /// Failed archive-backfill attempts by reason: `archive_not_found`,
     /// `archive_fetch`, `archive_timeout`, `missing_committee`,
     /// `verification` (the archive served a blob that does not verify — logged
-    /// as security-critical, never folded) or `currency_lookup`. Every failure
-    /// is retried with capped backoff.
+    /// as security-critical, never folded), `over_state_cap` (the blob writes
+    /// more object states than `MAX_CHECKPOINT_OBJECT_STATES`, so its tree is
+    /// not built) or `currency_lookup`. Every failure is retried with capped
+    /// backoff.
     pub pusher_backfill_failures_total: IntCounterVec, // labels: ["reason"]
     /// Archive-backfill checkpoints not settled yet. Non-zero for long means
     /// the node still lacks objects it was told it needs.
     pub pusher_backfill_pending: IntGauge,
+    /// Lost checkpoints this node has recorded and still tracks: checkpoints
+    /// the pusher gave up on (a gap dropped at its retry deadline or by a
+    /// far-behind fast-forward), pending their archive backfill or folded and
+    /// pinned while a snapshot from them is still current — plus pending gaps
+    /// that have failed to decode or fold, recorded on the first failure and
+    /// deleted if the gap is repaired before its deadline. Persisted across
+    /// restarts; bounded by the record cap.
+    pub pusher_lost_checkpoints: IntGauge,
+    /// Lost checkpoints NOT recorded because the record was at its cap: each
+    /// is a cache gap the archive backfill will not repair. Alert on any
+    /// increase.
+    pub pusher_lost_checkpoints_overflow_total: IntCounter,
+    /// A sui-state-direct node's peer fallback for objects it cannot prove
+    /// itself (see `peer_fallback`). One count per attempt by how it ended:
+    /// `served` (a peer's answer passed every mirrored-node check and matched
+    /// this node's fullnode), `not_current` (authentic, but not the fullnode's
+    /// current reference), `unverified` (a peer's answer failed verification),
+    /// `unavailable` (no peer served it), `not_live`, `fullnode_error`,
+    /// `timed_out` (this node's own fullnode did not answer within the attempt
+    /// deadline). And one per READ that was due an attempt but got none —
+    /// reads, not attempts, so alert on the attempt outcomes: `skipped_frozen`,
+    /// `skipped_unconfirmed` (the fullnode not seen advancing since start),
+    /// `skipped_no_network`, `skipped_retry_wait`, `skipped_busy`,
+    /// `skipped_tracked_full`.
+    pub direct_peer_fallback_total: IntCounterVec, // labels: ["outcome"]
 
     /// Latest-checkpoint watermark samples refused by the rate bound, by
     /// consumer (`folder` = the checkpoint folder's per-tick scan bound and
@@ -207,6 +269,16 @@ impl OcsMetrics {
                 "Unix time of the last scan cursor advance, including fast-forward; 0 before any advance; not proof of successful cache folding",
                 registry,
             ).unwrap(),
+            pusher_upstream_last_advance_timestamp_seconds: register_int_gauge_with_registry!(
+                "ika_ocs_pusher_upstream_last_advance_timestamp_seconds",
+                "Unix time the sui-state-direct pusher last saw its own Sui fullnode report a checkpoint watermark above both its previous report and the scan cursor (stamped at boot on sui-state-direct until the first advance; 0 when no pusher runs); unchanged while the probe fails, hangs or answers no higher, so time() minus this is how long the fullnode has reported nothing new to the pusher",
+                registry,
+            ).unwrap(),
+            pusher_watermark_probe_failures_total: register_int_counter_with_registry!(
+                "ika_ocs_pusher_watermark_probe_failures_total",
+                "sui-state-direct pusher probes of its own Sui fullnode's checkpoint watermark that failed or passed their deadline",
+                registry,
+            ).unwrap(),
             changeset_contiguous_head: register_int_gauge_with_registry!(
                 "ika_ocs_changeset_contiguous_head",
                 "Highest contiguously verified changeset sequence; -1 before bootstrap or when no receiver runs",
@@ -225,6 +297,17 @@ impl OcsMetrics {
             changeset_last_progress_timestamp_seconds: register_int_gauge_with_registry!(
                 "ika_ocs_changeset_last_progress_timestamp_seconds",
                 "Unix time of the last contiguous changeset head advance; 0 before bootstrap",
+                registry,
+            ).unwrap(),
+            changeset_upstream_last_advance_timestamp_seconds: register_int_gauge_with_registry!(
+                "ika_ocs_changeset_upstream_last_advance_timestamp_seconds",
+                "Unix time a relay last served this node a Sui checkpoint past its changeset frontier (stamped at boot on sui-state-mirrored until the first advance; 0 when no receiver runs); time() minus this is how long no relay has served this node anything new",
+                registry,
+            ).unwrap(),
+            changeset_successor_seeks_total: register_int_counter_vec_with_registry!(
+                "ika_ocs_changeset_successor_seeks_total",
+                "Passes in which the changeset receiver, its frontier stalled, asked every relay for the next checkpoint, by outcome: advanced (a relay served it; relays with nothing newer were demoted), none (no relay had anything newer), failed",
+                &["outcome"],
                 registry,
             ).unwrap(),
             changeset_dropped_total: register_int_counter_with_registry!(
@@ -293,14 +376,14 @@ impl OcsMetrics {
             .unwrap(),
             pusher_backfill_outcomes_total: register_int_counter_vec_with_registry!(
                 "ika_ocs_pusher_backfill_outcomes_total",
-                "sui-state-direct archive backfill progress: per attempt fetched/verified/failed, per settled checkpoint folded/already_cached/nothing_to_fold",
+                "sui-state-direct archive backfill progress: per attempt fetched/verified/failed, per settled checkpoint folded/already_cached/nothing_to_fold/abandoned (abandoned = a recorded lost checkpoint the archive no longer holds; alert on any increase)",
                 &["outcome"],
                 registry,
             )
             .unwrap(),
             pusher_backfill_failures_total: register_int_counter_vec_with_registry!(
                 "ika_ocs_pusher_backfill_failures_total",
-                "Failed archive-backfill attempts by reason (archive_not_found, archive_fetch, archive_timeout, missing_committee, verification, currency_lookup); every failure is retried with capped backoff",
+                "Failed archive-backfill attempts by reason (archive_not_found, archive_fetch, archive_timeout, missing_committee, verification, over_state_cap, currency_lookup); every failure is retried with capped backoff",
                 &["reason"],
                 registry,
             )
@@ -308,6 +391,25 @@ impl OcsMetrics {
             pusher_backfill_pending: register_int_gauge_with_registry!(
                 "ika_ocs_pusher_backfill_pending",
                 "Archive-backfill checkpoints this sui-state-direct node has not settled yet; non-zero for long means it still lacks objects it was told it needs",
+                registry,
+            )
+            .unwrap(),
+            pusher_lost_checkpoints: register_int_gauge_with_registry!(
+                "ika_ocs_pusher_lost_checkpoints",
+                "Checkpoints the sui-state-direct pusher gave up on that this node has recorded and still tracks (pending their archive backfill, or folded and pinned while still current), plus pending gaps that have failed to decode or fold (recorded on the first failure, deleted if repaired before the deadline); persisted across restarts",
+                registry,
+            )
+            .unwrap(),
+            pusher_lost_checkpoints_overflow_total: register_int_counter_with_registry!(
+                "ika_ocs_pusher_lost_checkpoints_overflow_total",
+                "Checkpoints the sui-state-direct pusher gave up on but could not record because the lost-checkpoint record was full; each is a cache gap the archive backfill will not repair — alert on any increase",
+                registry,
+            )
+            .unwrap(),
+            direct_peer_fallback_total: register_int_counter_vec_with_registry!(
+                "ika_ocs_direct_peer_fallback_total",
+                "A sui-state-direct node's peer fallback for objects it cannot prove itself: attempts by outcome (served, not_current, unverified, unavailable, not_live, fullnode_error, timed_out), and reads (not attempts) due an attempt that got none (skipped_frozen, skipped_unconfirmed, skipped_no_network, skipped_retry_wait, skipped_busy, skipped_tracked_full)",
+                &["outcome"],
                 registry,
             )
             .unwrap(),
@@ -392,7 +494,48 @@ impl OcsMetrics {
         metrics.pusher_lag_checkpoints.set(-1);
         metrics.changeset_contiguous_head.set(-1);
         metrics.changeset_highest_seen.set(-1);
+        // Present at 0 from the start, so a rate over any outcome reads 0
+        // rather than absent on a node whose frontier never stalled.
+        for outcome in ["advanced", "none", "failed"] {
+            metrics
+                .changeset_successor_seeks_total
+                .with_label_values(&[outcome]);
+        }
         metrics
+    }
+
+    /// Start the changeset receiver's last-advance clock
+    /// ([`Self::changeset_upstream_last_advance_timestamp_seconds`]) at now,
+    /// unless it has started already. A sui-state-mirrored node calls it at
+    /// boot, before any Sui I/O, so a node whose receiver is never built ages
+    /// from boot rather than reading 0 like a node that runs no receiver; the
+    /// receiver calls it again when built, which keeps the boot start.
+    pub fn start_changeset_upstream_clock(&self) {
+        if self.changeset_upstream_last_advance_timestamp_seconds.get() == 0 {
+            self.changeset_upstream_last_advance_timestamp_seconds.set(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            );
+        }
+    }
+
+    /// Start the pusher's last-advance clock
+    /// ([`Self::pusher_upstream_last_advance_timestamp_seconds`]) at now,
+    /// unless it has started already. A sui-state-direct node calls it at
+    /// boot, so a pusher that never gets built ages from boot rather than
+    /// reading 0 like a node that runs no pusher; the pusher calls it again
+    /// when built, which keeps the boot start.
+    pub fn start_pusher_upstream_clock(&self) {
+        if self.pusher_upstream_last_advance_timestamp_seconds.get() == 0 {
+            self.pusher_upstream_last_advance_timestamp_seconds.set(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            );
+        }
     }
 
     pub fn new_for_testing() -> Arc<Self> {

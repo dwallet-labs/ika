@@ -408,6 +408,107 @@ shift the calibration of the fleet's rate alert, so it is a separate change. A
 spike on `sui_rpc_errors` is "the uplink is unhealthy" in the common case and
 "the uplink answered with something we could not read" in the rest.
 
+## OCS pusher: lag cannot see a frozen fullnode
+
+`ika_ocs_pusher_lag_checkpoints` and `ika_ocs_pusher_stalled` compare the scan
+cursor with the node's own fullnode's watermark. When that fullnode stops
+answering, the tick ends before they are written and they keep their last
+healthy values. When it answers but stops syncing, the lag is measured against
+its frozen watermark and reads about 0. `ika_ocs_pusher_stalled` keeps its
+legacy meaning (lag over 100). Two families on `sui-state-direct` cover the
+gap:
+
+- `ika_ocs_pusher_upstream_last_advance_timestamp_seconds` (gauge): Unix time
+  the pusher last saw its fullnode report a checkpoint watermark above both
+  its previous report and the scan cursor. It measures the fullnode's reported
+  watermark, not what the node has folded. On `sui-state-direct` it is stamped
+  at boot, before any Sui I/O, so a node whose pusher never gets built ages
+  from boot too; it is 0 on nodes that run no pusher. So `> 0` means exactly
+  "a sui-state-direct node", from boot on: gate on it. Do not gate on
+  `ika_ocs_role_info{role="sui_state_direct"}`, which is set only once the
+  connector stack's chain-identifier probe has answered, a probe with no
+  deadline, so a direct node hung there would be missed. It is left alone
+  while the probe fails, hangs or answers nothing past the cursor, so
+  `time() - ika_ocs_pusher_upstream_last_advance_timestamp_seconds` is how long
+  the fullnode has reported nothing new to the pusher. The watermark is
+  sampled once per pusher tick, so a tick held by slow checkpoint fetches ages
+  it for the whole tick. The 300 s healthy peak quoted for direct nodes was
+  measured on cursor no-progress, not on this gauge: measure this gauge's
+  healthy peak across the fleet after rollout before paging on it.
+- `ika_ocs_pusher_watermark_probe_failures_total` (counter): watermark probes
+  that failed or passed their 60 s deadline, at most one per tick, including
+  the probe that builds the pusher on a first start. It is flat when the
+  fullnode answers but has stopped syncing, so it complements the gauge rather
+  than replacing it.
+
+The pusher also logs one `ERROR` ("Sui fullnode is not advancing") after five
+minutes without an advance, and one `INFO` when the watermark moves again. A
+timer in the pusher's loop checks, so the `ERROR` comes even while a tick is
+held by a read of the fullnode that never returns.
+
+Because the gauge ages from process boot, an alert on it also needs an uptime
+condition, like the cursor alert's, so a node that just started is not paged
+before its fullnode has had time to answer. `THRESHOLD` is the healthy peak
+measured after rollout plus margin:
+
+```promql
+max by (network, host) (
+  time() - (ika_ocs_pusher_upstream_last_advance_timestamp_seconds{metrics_source="ika-proxy"} > 0)
+) > THRESHOLD
+and on (network, host)
+max by (network, host) (uptime{process="validator",metrics_source="ika-proxy"}) > 600
+```
+
+## OCS changeset receiver: a frozen relay reads as caught up
+
+On mirrored and peer-only nodes, a relay whose own fullnode is dead or stuck
+serves empty changeset pages, which read exactly like being caught up.
+`ika_ocs_changeset_highest_seen - ika_ocs_changeset_contiguous_head` stays 0,
+so the gap alert never fires. These families cover that case:
+
+- `ika_ocs_changeset_upstream_last_advance_timestamp_seconds` (gauge): Unix
+  time a relay last served this node a checkpoint past its changeset
+  frontier. On sui-state-mirrored nodes it is stamped at boot, before any Sui
+  I/O, so a node whose receiver is never built ages from boot too; it is 0 on
+  nodes that run no receiver (sui-state-direct). So `> 0` means exactly "a
+  sui-state-mirrored node", from boot on: gate on it, not on
+  `ika_ocs_role_info{role="sui_state_mirrored"}`, which is set only once the
+  connector stack's first Sui reads have answered. Unlike
+  `ika_ocs_changeset_last_progress_timestamp_seconds`, which is 0 until the
+  first advance, it ages even when no relay ever served this node, so
+  `time() - ika_ocs_changeset_upstream_last_advance_timestamp_seconds` is how
+  long no relay has served the node anything new. It is stamped on every page
+  that advances the frontier, so it keeps moving through the hours-long
+  catch-up after a restart, and checked at least once per receiver poll
+  (2 s); measure its healthy peak across the fleet after
+  rollout before paging on it. Because it ages from boot, an alert also needs
+  the uptime condition, as for the pusher's gauge:
+
+  ```promql
+  max by (network, host) (
+    time() - (ika_ocs_changeset_upstream_last_advance_timestamp_seconds{metrics_source="ika-proxy"} > 0)
+  ) > THRESHOLD
+  and on (network, host)
+  max by (network, host) (uptime{process="validator",metrics_source="ika-proxy"}) > 600
+  ```
+- `ika_ocs_changeset_successor_seeks_total{outcome}` (counter, all three
+  outcomes present from the start): once the frontier has stalled for 30 s,
+  the receiver asks every relay for the next checkpoint, at most every 30 s.
+  - `advanced`: a relay served it, and the relays that had nothing newer were
+    demoted.
+  - `none`: no relay had anything newer.
+  - `failed`: the pass failed.
+- `ika_ocs_serve_changeset_part_reads_total{outcome}` (counter, on the
+  serving relay, both outcomes present from the start): changesets of
+  checkpoints too large to read whole, served from their part read
+  (`served`), or refused with the reason (`failed`). Mirrored nodes that
+  need a `failed` checkpoint cannot advance past it through that relay until
+  it is served; one that is bootstrapping begins after it.
+
+The receiver logs one `ERROR` ("no Sui state relay is advancing") after five
+minutes without an advance, and one `INFO` when a relay serves a newer
+checkpoint again.
+
 ## A process registers only the families it drives
 
 The three `NodeMode`s share one start sequence, and it used to register nearly
@@ -795,7 +896,10 @@ ika_ocs_changeset_gap_total
 ika_ocs_changeset_highest_seen
 ika_ocs_changeset_last_progress_timestamp_seconds
 ika_ocs_changeset_pending_depth
+ika_ocs_changeset_successor_seeks_total
+ika_ocs_changeset_upstream_last_advance_timestamp_seconds
 ika_ocs_committee_head_epoch
+ika_ocs_direct_peer_fallback_total
 ika_ocs_dynamic_fields_walk_entries_returned_total
 ika_ocs_dynamic_fields_walk_entries_seen_total
 ika_ocs_dynamic_fields_walk_entries_skipped_encoding_total
@@ -821,9 +925,13 @@ ika_ocs_pusher_gap_archive_repairs_total
 ika_ocs_pusher_gap_dropped_total
 ika_ocs_pusher_lag_checkpoints
 ika_ocs_pusher_last_progress_timestamp_seconds
+ika_ocs_pusher_lost_checkpoints
+ika_ocs_pusher_lost_checkpoints_overflow_total
 ika_ocs_pusher_pushed_total
 ika_ocs_pusher_skipped_irrelevant_total
 ika_ocs_pusher_stalled
+ika_ocs_pusher_upstream_last_advance_timestamp_seconds
+ika_ocs_pusher_watermark_probe_failures_total
 ika_ocs_ratchet_failures_total
 ika_ocs_ratchet_stalled
 ika_ocs_relay_failures_total
@@ -831,6 +939,7 @@ ika_ocs_relay_peer_failover_total
 ika_ocs_relay_request_latency_seconds
 ika_ocs_relay_request_total
 ika_ocs_role_info
+ika_ocs_serve_changeset_part_reads_total
 ika_ocs_serve_latency_seconds
 ika_ocs_serve_request_by_peer_total
 ika_ocs_serve_request_total
