@@ -1,23 +1,18 @@
 // Copyright (c) dWallet Labs, Ltd.
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
-/// Implements Sui Object Display for user-owned objects.
+/// Holds the package `Publisher` for Sui Object Display.
 ///
-/// The default fields for Display are:
-/// - name
-/// - description
-/// - image_url
-/// - link
-/// - project_url
-///
-/// Optionally:
-/// - thumbnail_url
-/// - creator
+/// Sui no longer allows creating Display V1 objects: from the 1.85 framework on,
+/// `sui::display::new` aborts with `ENoLongerSupported`. A new deployment
+/// therefore creates no `Display` here and keeps only the `Publisher`, which is
+/// what `sui::display_registry` needs to create a Display V2 for a type of this
+/// package, or to claim the one Sui migrates from an existing V1 `Display`.
+/// Deployments initialized before that keep their V1 displays in `inner`.
 module ika_system::display;
 
-use ika_system::staked_ika::StakedIka;
-use std::{string::String, type_name};
-use sui::{display::{Self, Display}, object_bag::{Self, ObjectBag}, package::Publisher};
+use std::string::String;
+use sui::{object_bag::{Self, ObjectBag}, package::Publisher};
 
 // === Structs ===
 
@@ -32,38 +27,12 @@ public struct PublisherKey() has copy, drop, store;
 
 // === Package Functions ===
 
-/// Creates the `ObjectDisplay` instance with default objects in it.
-public(package) fun create(p: Publisher, staked_ika_image_url: String, ctx: &mut TxContext) {
+/// Creates the `ObjectDisplay` instance holding the `Publisher`. The image URL
+/// is no longer used, since no V1 `Display` can be created; the parameter stays
+/// because `init::initialize` passes it through from its public signature.
+public(package) fun create(p: Publisher, _staked_ika_image_url: String, ctx: &mut TxContext) {
     let mut inner = object_bag::new(ctx);
-
-    inner.add(
-        type_name::with_defining_ids<StakedIka>(),
-        init_staked_ika_display(&p, staked_ika_image_url, ctx),
-    );
     inner.add(PublisherKey(), p);
 
     transfer::share_object(ObjectDisplay { id: object::new(ctx), inner })
-}
-
-// === Private Functions ===
-
-/// Creates initial `Display` for the `StakedIka` type.
-#[allow(deprecated_usage)]
-fun init_staked_ika_display(
-    p: &Publisher,
-    image_url: String,
-    ctx: &mut TxContext,
-): Display<StakedIka> {
-    let mut d = display::new(p, ctx);
-
-    d.add(b"name".to_string(), b"Staked IKA ({principal} INKU)".to_string());
-    d.add(
-        b"description".to_string(),
-        b"Staked for validator: {validator_id}, activates at: {activation_epoch}".to_string(),
-    );
-    d.add(b"image_url".to_string(), image_url);
-    d.add(b"project_url".to_string(), b"https://ika.xyz/".to_string());
-    d.add(b"link".to_string(), b"".to_string());
-    d.update_version();
-    d
 }
