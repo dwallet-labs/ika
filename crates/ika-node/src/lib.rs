@@ -2296,7 +2296,7 @@ impl IkaNode {
         dwallet_checkpoint_metrics: Arc<DWalletCheckpointMetrics>,
         dwallet_mpc_metrics: Arc<DWalletMPCMetrics>,
         system_checkpoint_metrics: Arc<SystemCheckpointMetrics>,
-        _ika_node_metrics: Arc<IkaNodeMetrics>,
+        ika_node_metrics: Arc<IkaNodeMetrics>,
         ika_tx_validator_metrics: Arc<IkaTxValidatorMetrics>,
         previous_epoch_last_dwallet_checkpoint_sequence_number: u64,
         previous_epoch_last_system_checkpoint_sequence_number: u64,
@@ -2425,6 +2425,17 @@ impl IkaNode {
         // seed at all) is fatal here; a seed the network's certificate does
         // not name resolves to a non-participating epoch rather than an abort,
         // because the abort made the documented rotation flow a crashloop.
+        //
+        // Bounded from here until `DWalletMPCService::new` returns. Both of
+        // this epoch's derivations of the MPC key material from the root seed
+        // run synchronously in that span, and the first one hung for days on
+        // a mainnet validator at the 479→480 boundary. On breach the node
+        // exits so its supervisor restarts it; see
+        // `reconfig_watchdog::KeyDerivationWatchdog`.
+        let key_derivation_watchdog = reconfig_watchdog::KeyDerivationWatchdog::arm(
+            ika_node_metrics.reconfig_phase.clone(),
+            epoch_store.epoch(),
+        );
         let seed_resolution = match DWalletMPCService::verify_validator_keys(&epoch_store, config) {
             Ok(resolution) => resolution,
             Err(e) => {
@@ -2492,6 +2503,7 @@ impl IkaNode {
             &seed_resolution,
             network_owned_address_signing_key_id,
         );
+        key_derivation_watchdog.disarm();
 
         // create a new map that gets injected into both the consensus handler and the consensus adapter
         // the consensus handler will write values forwarded from consensus, and the consensus adapter
