@@ -106,7 +106,11 @@ pub struct IkaNodeMetrics {
     /// teardown-to-restart window (#1864), and the value names the hanging
     /// await. Every mode arms that watchdog — a fullnode or notifier crosses
     /// the same unbounded awaits in `reconfigure_state` — so this is not
-    /// validator-only telemetry.
+    /// validator-only telemetry. A validator also reads
+    /// `phase::KEY_DERIVATION` (5) while it derives the entering epoch's MPC
+    /// key material at the epoch's component start, at boot and at a
+    /// boundary alike (`reconfig_watchdog::KeyDerivationWatchdog`); that
+    /// normally takes seconds.
     pub reconfig_phase: IntGauge,
 }
 
@@ -191,7 +195,8 @@ impl IkaNodeMetrics {
             reconfig_phase: register_int_gauge_with_registry!(
                 "ika_reconfig_phase",
                 "Sub-phase of the epoch-reconfiguration critical section while the reconfig \
-                 watchdog is armed; 0 outside it",
+                 watchdog is armed, or 5 while the epoch's MPC key derivation runs; 0 outside \
+                 both",
                 registry,
             )
             .unwrap(),
