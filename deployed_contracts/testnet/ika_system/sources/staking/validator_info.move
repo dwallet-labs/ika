@@ -438,7 +438,7 @@ public(package) fun destroy(self: ValidatorInfo) {
         previous_mpc_data_bytes,
         ..,
     } = self;
-    metadata.destroy();
+    let _ = metadata.destroy();
         mpc_data_bytes.destroy!(|mut mpc_data_bytes| {
         while (mpc_data_bytes.length() != 0) {
             mpc_data_bytes.pop_back();

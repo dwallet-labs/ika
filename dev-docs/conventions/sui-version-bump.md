@@ -55,7 +55,7 @@ the locations below and runs in CI; it fails the build on drift.
    mysten-sim copies and simtest panics `there is no reactor running` (the
    reactor one msim sets isn't seen by the other). Also confirm that rev's
    `msim-tokio` version still equals root `Cargo.toml`'s exact `tokio` pin
-   (currently `=1.52.1`), or the `[patch.crates-io.tokio]` no-ops — bump the
+   (currently `=1.54.1`), or the `[patch.crates-io.tokio]` no-ops — bump the
    pin if it changed.
 6. **Local dev environments** — everyone running localnets needs the
    matching `sui` binary on PATH (announce in the PR; see

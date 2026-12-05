@@ -1859,6 +1859,7 @@ public(package) fun register_session_identifier(
 /// ### Parameters
 /// - `self`: Mutable reference to the coordinator
 /// - `ctx`: Transaction context for object creation
+#[allow(deprecated_usage)]
 public(package) fun request_dwallet_network_encryption_key_dkg(
     self: &mut DWalletCoordinatorInner,
     params_for_network: vector<u8>,

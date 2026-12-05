@@ -68,7 +68,7 @@ fun validate_with_transport(addr: &String, transport: String): bool {
 
     // Find the parts by iterating through the string once
     let mut part_start = 1; // Skip first slash
-    let mut part_num = 0;
+    let mut part_num = 0u64;
     let mut protocol = string::utf8(b"");
     let mut address = string::utf8(b"");
     let mut actual_transport = string::utf8(b"");
@@ -171,6 +171,7 @@ fun validate_with_transport(addr: &String, transport: String): bool {
 ///
 /// # Returns
 /// * `true` if the IPv4 address is valid, `false` otherwise
+#[allow(deprecated_usage)]
 fun is_valid_ipv4(ip: &String): bool {
     let len = ip.length();
     let mut parts: vector<String> = vector::empty();
@@ -240,6 +241,7 @@ fun is_valid_ipv4(ip: &String): bool {
 ///
 /// # Returns
 /// * `true` if the IPv6 address is valid, `false` otherwise
+#[allow(deprecated_usage)]
 fun is_valid_ipv6(ip: &String): bool {
     let len = ip.length();
     let mut parts: vector<String> = vector::empty();
@@ -308,6 +310,7 @@ fun is_valid_ipv6(ip: &String): bool {
 ///
 /// # Returns
 /// * `true` if the DNS hostname is valid, `false` otherwise
+#[allow(deprecated_usage)]
 fun is_valid_dns(hostname: &String): bool {
     let len = hostname.length();
     if (len < 1 || len > 253) return false;
