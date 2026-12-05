@@ -4,25 +4,20 @@
 #[allow(unused_mut_ref)]
 module ika_system::e2e_runner;
 
-use ika_system::{
+use ika_common::{
     bls_committee::BlsCommittee,
-    dwallet_2pc_mpc_coordinator::DWalletCoordinator,
-    dwallet_checkpoint::{Self, dwallet_mpc_network_dkg_output},
-    dwallet_pricing::{Self, DWalletPricing},
+    protocol_cap::ProtocolCap,
+    system_object_cap::{Self, SystemObjectCap}
+};
+use ika_system::{
     init,
     system::System,
-    system_inner::ProtocolCap,
+    system_checkpoint::{Self, SystemCheckpointMessageKind},
     test_utils as ika_test_utils,
     test_validator::{Self, TestValidator}
 };
-use std::unit_test::assert_eq;
-use sui::{
-    clock::{Self, Clock},
-    coin::{Self, burn_for_testing},
-    test_scenario::{Self, Scenario},
-    test_utils,
-    vec_map
-};
+use std::unit_test;
+use sui::{clock::{Self, Clock}, test_scenario::{Self, Scenario}};
 
 const DEFAULT_PROTOCOL_VERSION: u64 = 1;
 const DEFAULT_CHAIN_START_TIMESTAMP_MS: u64 = 1717244800000; // 2024-05-31 00:00:00 UTC
@@ -42,8 +37,12 @@ const DEFAULT_REWARD_SLASHING_RATE: u16 = 100;
 /// The test runner for end-to-end tests.
 public struct TestRunner {
     scenario: Scenario,
+    /// The time the next transaction runs at, unless the test `Clock` is already past it.
+    /// See `next_tx`.
     timestamp_ms: u64,
     admin: address,
+    /// The sequence number of the last system checkpoint submitted by the runner.
+    last_system_checkpoint_sequence_number: u64,
 }
 
 /// Add any parameters to the initialization, such as the protocol version and epoch duration.
@@ -81,7 +80,7 @@ public struct InitBuilder {
 ///    .max_validator_count(100)
 ///    .build();
 ///
-/// runner.tx!(admin, |staking, system, ctx| { /* ... */ });
+/// runner.tx!(admin, |system, clock, ctx| { /* ... */ });
 /// ```
 public fun prepare(admin: address): InitBuilder {
     InitBuilder {
@@ -197,6 +196,7 @@ public fun build(self: InitBuilder): TestRunner {
     let ctx = scenario.ctx();
 
     init::init_for_testing(ctx);
+    system_object_cap::init_for_testing(ctx);
 
     // We need an upgrade cap for package with address 0x0
     let ika_upgrade_cap = sui::package::test_publish(ctx.fresh_object_address().to_id(), ctx);
@@ -205,16 +205,18 @@ public fun build(self: InitBuilder): TestRunner {
         ctx,
     );
     let mut ika_treasury_cap = ika_test_utils::ika_treasury_for_testing(ctx);
-    ika_treasury_cap
+    let _ = ika_treasury_cap
         .supply_mut()
         .increase_supply(10_000_000_000 * 1_000_000_000)
         .destroy_for_testing();
 
     scenario.next_tx(admin);
     let cap = scenario.take_from_sender<init::InitCap>();
+    let system_object_cap = scenario.take_from_sender<SystemObjectCap>();
     let ctx = scenario.ctx();
     let protocol_cap = init::initialize_for_testing(
         cap,
+        system_object_cap,
         ika_upgrade_cap,
         ika_system_upgrade_cap,
         ika_treasury_cap,
@@ -234,10 +236,10 @@ public fun build(self: InitBuilder): TestRunner {
     transfer::public_transfer(protocol_cap, admin);
     scenario.next_tx(admin);
 
-    TestRunner { scenario, timestamp_ms: 0, admin }
+    TestRunner { scenario, timestamp_ms: 0, admin, last_system_checkpoint_sequence_number: 0 }
 }
 
-/// Get the admin address that published Walrus System and Staking.
+/// Get the admin address that published the Ika system.
 public fun admin(self: &TestRunner): address { self.admin }
 
 /// Access runner's `Scenario`.
@@ -254,6 +256,20 @@ public fun set_timestamp_ms(self: &mut TestRunner, timestamp_ms: u64) {
 
 /// Access the current timestamp.
 public fun timestamp_ms(self: &mut TestRunner): u64 { self.timestamp_ms }
+
+/// Starts a new transaction sent by `sender`.
+///
+/// The test `Clock` (`clock::borrow()`) advances by 1 ms with every transaction. When the
+/// runner's timestamp is ahead of it, as after `increment_timestamp_ms`, the transaction
+/// runs exactly at the runner's timestamp, so the steps of a test happen at the times it
+/// sets, and transactions in between do not shift them.
+public fun next_tx(self: &mut TestRunner, sender: address) {
+    self.scenario.next_tx(sender);
+    if (self.timestamp_ms > clock::borrow().timestamp_ms()) {
+        let ctx_builder = self.scenario.ctx_builder().set_clock_timestamp(self.timestamp_ms);
+        self.scenario.next_with_context(ctx_builder);
+    };
+}
 
 /// Access the current epoch of the system.
 public fun epoch(self: &mut TestRunner): u64 {
@@ -281,14 +297,6 @@ public fun next_epoch_active_committee(self: &mut TestRunner): Option<BlsCommitt
     committee
 }
 
-public fun current_pricing(self: &mut TestRunner): DWalletPricing {
-    self.scenario.next_tx(self.admin);
-    let dwallet_2pc_mpc_coordinator = self.scenario.take_shared<DWalletCoordinator>();
-    let pricing = dwallet_2pc_mpc_coordinator.current_pricing();
-    test_scenario::return_shared(dwallet_2pc_mpc_coordinator);
-    pricing
-}
-
 /// Returns the default epoch duration.
 public fun default_epoch_duration_ms(): u64 { DEFAULT_EPOCH_DURATION_MS }
 
@@ -298,102 +306,42 @@ public fun default_chain_start_timestamp_ms(): u64 { DEFAULT_CHAIN_START_TIMESTA
 /// Returns the default max validator change count.
 public fun default_max_validator_change_count(): u64 { DEFAULT_MAX_VALIDATOR_CHANGE_COUNT }
 
-/// Run a transaction as a `sender`, and call the function `f` with the `System` and `TxContext` as arguments.
-///
-/// This is used for initialization of the system, where the `DWalletCoordinator` is not yet created.
-public macro fun tx_for_initialization(
+/// Run a transaction as a `sender`, and call the function `f` with the `System`,
+/// `Clock` and `TxContext` as arguments.
+public macro fun tx(
     $runner: &mut TestRunner,
     $sender: address,
     $f: |&mut System, &Clock, &mut TxContext|,
 ) {
     let runner = $runner;
-    let timestamp_ms = runner.timestamp_ms();
+    runner.next_tx($sender);
     let scenario = runner.scenario();
-    scenario.next_tx($sender);
     let mut system = scenario.take_shared<System>();
-    let mut clock = clock::create_for_testing(scenario.ctx());
-    clock.set_for_testing(timestamp_ms);
     let ctx = scenario.ctx();
 
-    $f(&mut system, &clock, ctx);
+    $f(&mut system, clock::borrow(), ctx);
 
     test_scenario::return_shared(system);
-    clock::destroy_for_testing(clock);
 }
 
-/// Run a transaction as a `sender`, and call the function `f` with the `System`, `ProtocolCap` and `TxContext` as arguments.
-///
-/// This is used for initialization of the system, where the `DWalletCoordinator` is not yet created.
-public macro fun tx_for_initialization_with_protocol_cap(
+/// Run a transaction as a `sender`, and call the function `f` with the `System`,
+/// `ProtocolCap`, `Clock` and `TxContext` as arguments.
+public macro fun tx_with_protocol_cap(
     $runner: &mut TestRunner,
     $sender: address,
     $f: |&mut System, &ProtocolCap, &Clock, &mut TxContext|,
 ) {
     let runner = $runner;
-    let timestamp_ms = runner.timestamp_ms();
+    runner.next_tx($sender);
     let scenario = runner.scenario();
-    scenario.next_tx($sender);
     let mut system = scenario.take_shared<System>();
     let protocol_cap = scenario.take_from_sender<ProtocolCap>();
-    let mut clock = clock::create_for_testing(scenario.ctx());
-    clock.set_for_testing(timestamp_ms);
     let ctx = scenario.ctx();
 
-    $f(&mut system, &protocol_cap, &clock, ctx);
+    $f(&mut system, &protocol_cap, clock::borrow(), ctx);
 
     test_scenario::return_shared(system);
-    test_scenario::return_to_address($sender, protocol_cap);
-    clock::destroy_for_testing(clock);
-}
-
-/// Run a transaction as a `sender`, and call the function `f` with the `System`,
-/// `DWalletCoordinator`, and `TxContext` as arguments.
-public macro fun tx(
-    $runner: &mut TestRunner,
-    $sender: address,
-    $f: |&mut System, &mut DWalletCoordinator, &Clock, &mut TxContext|,
-) {
-    let runner = $runner;
-    let timestamp_ms = runner.timestamp_ms();
-    let scenario = runner.scenario();
-    scenario.next_tx($sender);
-    let mut system = scenario.take_shared<System>();
-    let mut dwallet_2pc_mpc_coordinator = scenario.take_shared<DWalletCoordinator>();
-    let mut clock = clock::create_for_testing(scenario.ctx());
-    clock.set_for_testing(timestamp_ms);
-    let ctx = scenario.ctx();
-
-    $f(&mut system, &mut dwallet_2pc_mpc_coordinator, &clock, ctx);
-
-    test_scenario::return_shared(system);
-    test_scenario::return_shared(dwallet_2pc_mpc_coordinator);
-    clock::destroy_for_testing(clock);
-}
-
-/// Run a transaction as a `sender`, and call the function `f` with the `System`,
-/// `DWalletCoordinator`, and `TxContext` as arguments.
-public macro fun tx_with_protocol_cap(
-    $runner: &mut TestRunner,
-    $sender: address,
-    $f: |&mut System, &mut DWalletCoordinator, &ProtocolCap, &Clock, &mut TxContext|,
-) {
-    let runner = $runner;
-    let timestamp_ms = runner.timestamp_ms();
-    let scenario = runner.scenario();
-    scenario.next_tx($sender);
-    let mut system = scenario.take_shared<System>();
-    let mut dwallet_2pc_mpc_coordinator = scenario.take_shared<DWalletCoordinator>();
-    let protocol_cap = scenario.take_from_sender<ProtocolCap>();
-    let mut clock = clock::create_for_testing(scenario.ctx());
-    clock.set_for_testing(timestamp_ms);
-    let ctx = scenario.ctx();
-
-    $f(&mut system, &mut dwallet_2pc_mpc_coordinator, &protocol_cap, &clock, ctx);
-
-    test_scenario::return_shared(system);
-    test_scenario::return_shared(dwallet_2pc_mpc_coordinator);
     scenario.return_to_sender(protocol_cap);
-    clock::destroy_for_testing(clock);
 }
 
 /// Returns TransactionEffects of the last transaction.
@@ -403,7 +351,7 @@ public fun last_tx_effects(runner: &mut TestRunner): test_scenario::TransactionE
 
 /// Destroy the test runner and all resources.
 public fun destroy(self: TestRunner) {
-    test_utils::destroy(self)
+    unit_test::destroy(self)
 }
 
 public fun setup_default_test_runner_and_validators(): (TestRunner, vector<TestValidator>) {
@@ -413,15 +361,13 @@ public fun setup_default_test_runner_and_validators(): (TestRunner, vector<TestV
     (runner, validators)
 }
 
+/// Registers, stakes with and adds `validators`, then initializes the system, which selects
+/// them as the committee of epoch 1, and advances to epoch 1.
 public fun initialize_committee_for_epoch_one(
     runner: &mut TestRunner,
     validators: &mut vector<TestValidator>,
     initial_timestamp_ms: Option<u64>,
     increment_timestamp_ms_before_initialization: Option<u64>,
-    default_pricing: Option<DWalletPricing>,
-    default_supported_curves_to_signature_algorithms_to_hash_schemes: Option<
-        vec_map::VecMap<u32, vec_map::VecMap<u32, vector<u32>>>,
-    >,
 ) {
     let admin = runner.admin();
     runner.set_timestamp_ms(initial_timestamp_ms.destroy_or!(DEFAULT_CHAIN_START_TIMESTAMP_MS));
@@ -429,7 +375,7 @@ public fun initialize_committee_for_epoch_one(
     // === register candidates ===
 
     validators.do_mut!(|validator| {
-        runner.tx_for_initialization!(validator.sui_address(), |system, _clock, ctx| {
+        runner.tx!(validator.sui_address(), |system, _clock, ctx| {
             let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
                 validator.name(),
                 validator.protocol_pubkey_bytes(),
@@ -453,7 +399,7 @@ public fun initialize_committee_for_epoch_one(
     // === stake with each validator ===
 
     validators.do_mut!(|validator| {
-        runner.tx_for_initialization!(validator.sui_address(), |system, _clock, ctx| {
+        runner.tx!(validator.sui_address(), |system, _clock, ctx| {
             let coin = ika_test_utils::mint_inku(validator.stake_amount(), ctx);
             let staked_ika = system.request_add_stake(coin, validator.validator_id(), ctx);
             validator.staked_ika().push_back(staked_ika);
@@ -463,7 +409,7 @@ public fun initialize_committee_for_epoch_one(
     // === join committee each validator ===
 
     validators.do_ref!(|validator| {
-        runner.tx_for_initialization!(validator.sui_address(), |system, _clock, _ctx| {
+        runner.tx!(validator.sui_address(), |system, _clock, _ctx| {
             system.request_add_validator(validator.cap());
         });
     });
@@ -474,368 +420,82 @@ public fun initialize_committee_for_epoch_one(
     runner.increment_timestamp_ms(increment_timestamp_ms_before_initialization.destroy_or!(
         DEFAULT_EPOCH_DURATION_MS,
     ));
-    runner.tx_for_initialization_with_protocol_cap!(admin, |system, protocol_cap, clock, ctx| {
-        let pricing = if (default_pricing.is_some()) {
-            *default_pricing.borrow()
-        } else {
-            // default pricing is 0 for all protocols
-            let mut pricing = dwallet_pricing::empty();
-            pricing.insert_or_update_dwallet_pricing(0, option::none(), 0, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::none(), 1, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::none(), 2, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::none(), 3, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::none(), 4, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::some(0), 5, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::some(0), 6, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::some(0), 7, 0, 0, 0, 0);
-            pricing.insert_or_update_dwallet_pricing(0, option::some(0), 8, 0, 0, 0, 0);
-            pricing
-        };
-        let supported_curves_to_signature_algorithms_to_hash_schemes = if (
-            default_supported_curves_to_signature_algorithms_to_hash_schemes.is_some()
-        ) {
-            *default_supported_curves_to_signature_algorithms_to_hash_schemes.borrow()
-        } else {
-            let mut supported_curves_to_signature_algorithms_to_hash_schemes = vec_map::empty();
-            // default support to curve: secp256k1 -> signature algorithm: ecdsa -> hash scheme: keccak256, sha256
-            supported_curves_to_signature_algorithms_to_hash_schemes.insert(
-                0u32,
-                vec_map::from_keys_values(vector[0u32], vector[vector[0u32, 1u32]]),
-            );
-            supported_curves_to_signature_algorithms_to_hash_schemes
-        };
-        system.initialize(
-            pricing,
-            supported_curves_to_signature_algorithms_to_hash_schemes,
+    runner.tx_with_protocol_cap!(admin, |system, protocol_cap, clock, ctx| {
+        let advance_epoch_approver = system.initialize(
             DEFAULT_MAX_VALIDATOR_CHANGE_COUNT,
             protocol_cap,
             clock,
-            ctx,
         );
+        system.advance_epoch(advance_epoch_approver, clock, ctx);
         validators.do_ref!(
             |validator| assert!(system.active_committee().contains(&validator.validator_id())),
         );
     });
-
-    runner.perform_network_encryption_key_dkg(validators);
 }
 
-public fun perform_network_encryption_key_dkg(
+/// Builds a system checkpoint for the current epoch from `messages`, signs it with all of
+/// `validators` and submits it with `process_checkpoint_message_by_quorum`.
+///
+/// `validators` must be the active committee of the current epoch.
+public fun submit_system_checkpoint(
     runner: &mut TestRunner,
-    validators: &mut vector<TestValidator>,
+    validators: &vector<TestValidator>,
+    messages: vector<SystemCheckpointMessageKind>,
 ) {
     let admin = runner.admin();
     let epoch = runner.epoch();
-    runner.tx_with_protocol_cap!(
-        admin,
-        |system, dwallet_2pc_mpc_coordinator, protocol_cap, _clock, ctx| {
-            system.request_dwallet_network_encryption_key_dkg_by_cap(
-                dwallet_2pc_mpc_coordinator,
-                protocol_cap,
-                x"",
-                ctx,
-            );
+    let sequence_number = runner.last_system_checkpoint_sequence_number + 1;
+    runner.last_system_checkpoint_sequence_number = sequence_number;
 
-            let dwallet_network_encryption_key_id = system.dwallet_2pc_mpc_coordinator_network_encryption_key_ids()[
-                0,
-            ];
-            let next_checkpoint_sequence_number = dwallet_2pc_mpc_coordinator
-                .last_processed_checkpoint_sequence_number()
-                .map!(|x| x + 1)
-                .destroy_or!(0);
-            let dwallet_network_encryption_key_dkg_message = dwallet_checkpoint::dwallet_mpc_network_dkg_output(
-                dwallet_network_encryption_key_id.to_bytes(),
-                x"",
-                true,
-                vector[0u32],
-                false,
-            );
-            let dwallet_checkpoint_message = dwallet_checkpoint::dwallet_checkpoint_message(
-                epoch,
-                next_checkpoint_sequence_number,
-                0,
-                vector[dwallet_network_encryption_key_dkg_message],
-            );
-            let dwallet_checkpoint_message_bytes = dwallet_checkpoint::dwallet_checkpoint_message_bytes(
-                dwallet_checkpoint_message,
-            );
-            let dwallet_checkpoint_message_intent = dwallet_checkpoint::dwallet_checkpoint_message_intent(
-                dwallet_checkpoint_message_bytes,
-                epoch,
-            );
-            let (signature, members_bitmap) = test_validator::sign(
-                validators,
-                dwallet_checkpoint_message_intent,
-            );
-            let reimbursement = dwallet_2pc_mpc_coordinator.process_checkpoint_message_by_quorum(
-                signature,
-                members_bitmap,
-                dwallet_checkpoint_message_bytes,
-                x"",
-                x"",
-                x"",
-                ctx,
-            );
-
-            coin::burn_for_testing(reimbursement);
-        },
+    let message = system_checkpoint::system_checkpoint_message_bytes(
+        system_checkpoint::system_checkpoint_message(epoch, sequence_number, messages),
     );
-}
+    let (signature, members_bitmap) = test_validator::sign(
+        validators,
+        system_checkpoint::system_checkpoint_message_intent(message, epoch),
+    );
 
-public fun perform_network_encryption_key_reconfiguration(
-    runner: &mut TestRunner,
-    validators: &mut vector<TestValidator>,
-) {
-    let admin = runner.admin();
-    let epoch = runner.epoch();
-    runner.tx!(admin, |system, dwallet_2pc_mpc_coordinator, _clock, ctx| {
-        let dwallet_network_encryption_key_id = system.dwallet_2pc_mpc_coordinator_network_encryption_key_ids()[
-            0,
-        ];
-
-        let next_checkpoint_sequence_number = dwallet_2pc_mpc_coordinator
-            .last_processed_checkpoint_sequence_number()
-            .map!(|x| x + 1)
-            .destroy_or!(0);
-        let dwallet_network_encryption_key_reconfiguration_message = dwallet_checkpoint::dwallet_mpc_network_reconfiguration_output(
-            dwallet_network_encryption_key_id.to_bytes(),
-            x"",
-            true,
-            vector[0u32],
-            false,
-        );
-        let dwallet_checkpoint_message = dwallet_checkpoint::dwallet_checkpoint_message(
-            epoch,
-            next_checkpoint_sequence_number,
-            0,
-            vector[dwallet_network_encryption_key_reconfiguration_message],
-        );
-        let dwallet_checkpoint_message_bytes = dwallet_checkpoint::dwallet_checkpoint_message_bytes(
-            dwallet_checkpoint_message,
-        );
-        let dwallet_checkpoint_message_intent = dwallet_checkpoint::dwallet_checkpoint_message_intent(
-            dwallet_checkpoint_message_bytes,
-            epoch,
-        );
-        let (signature, members_bitmap) = test_validator::sign(
-            validators,
-            dwallet_checkpoint_message_intent,
-        );
-
-        let reimbursement = dwallet_2pc_mpc_coordinator.process_checkpoint_message_by_quorum(
-            signature,
-            members_bitmap,
-            dwallet_checkpoint_message_bytes,
-            x"",
-            x"",
-            x"",
-            ctx,
-        );
-
-        coin::burn_for_testing(reimbursement);
+    runner.tx!(admin, |system, _clock, ctx| {
+        system.process_checkpoint_message_by_quorum(signature, members_bitmap, message, ctx);
     });
 }
 
-public fun perform_default_pricing_calculation_votes(runner: &mut TestRunner) {
-    let admin = runner.admin();
-    runner.tx!(admin, |_system, dwallet_2pc_mpc_coordinator, _clock, _ctx| {
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::none(), 0);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::none(), 1);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::none(), 2);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::none(), 3);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::none(), 4);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::some(0), 5);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::some(0), 6);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::some(0), 7);
-        dwallet_2pc_mpc_coordinator.calculate_pricing_votes(0, option::some(0), 8);
-    });
+/// Submits the `EndOfPublish` system checkpoint message, which the system requires
+/// before it advances the epoch.
+public fun send_end_of_publish(runner: &mut TestRunner, validators: &vector<TestValidator>) {
+    runner.submit_system_checkpoint(validators, vector[system_checkpoint::end_of_publish()]);
 }
 
+/// Advances the clock to the middle of the epoch and selects the committee of the next epoch.
 public fun perform_mid_epoch_reconfiguration(
     runner: &mut TestRunner,
-    validators: &mut vector<TestValidator>,
     increment_timestamp_ms: Option<u64>,
 ) {
     let admin = runner.admin();
     runner.increment_timestamp_ms(increment_timestamp_ms.destroy_or!(
         DEFAULT_MID_CONFIGURATION_DELTA_MS,
     ));
-    runner.tx!(admin, |system, dwallet_2pc_mpc_coordinator, clock, ctx| {
-        system.request_reconfig_mid_epoch(dwallet_2pc_mpc_coordinator, clock, ctx);
+    runner.tx!(admin, |system, clock, _ctx| {
+        system.initiate_mid_epoch_reconfiguration(clock);
     });
-
-    runner.perform_network_encryption_key_reconfiguration(validators);
-    runner.perform_default_pricing_calculation_votes();
 }
 
-public fun perform_advance_epoch(runner: &mut TestRunner, increment_timestamp_ms: Option<u64>) {
+/// Submits the `EndOfPublish` message signed by `validators` (the active committee),
+/// advances the clock to the end of the epoch and advances the epoch.
+///
+/// No witness approval is needed, as the tests register no witnesses unless they say so.
+public fun perform_advance_epoch(
+    runner: &mut TestRunner,
+    validators: &vector<TestValidator>,
+    increment_timestamp_ms: Option<u64>,
+) {
     let admin = runner.admin();
+    runner.send_end_of_publish(validators);
     runner.increment_timestamp_ms(increment_timestamp_ms.destroy_or!(
         DEFAULT_EPOCH_DURATION_MS - DEFAULT_MID_CONFIGURATION_DELTA_MS,
     ));
-    runner.tx!(admin, |system, dwallet_2pc_mpc_coordinator, clock, ctx| {
-        system.request_lock_epoch_sessions(dwallet_2pc_mpc_coordinator, clock);
-        system.request_advance_epoch(dwallet_2pc_mpc_coordinator, clock, ctx);
-    });
-}
-
-public fun assert_pricing_values_for_default_protocols(
-    runner: &mut TestRunner,
-    expected_pricing_value: u64,
-) {
-    let current_pricing = runner.current_pricing();
-
-    let protocol0_value = current_pricing.try_get_dwallet_pricing_value(0, option::none(), 0);
-    assert_eq!(protocol0_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol0_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol0_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol0_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol1_value = current_pricing.try_get_dwallet_pricing_value(0, option::none(), 1);
-    assert_eq!(protocol1_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol1_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol1_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol1_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol2_value = current_pricing.try_get_dwallet_pricing_value(0, option::none(), 2);
-    assert_eq!(protocol2_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol2_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol2_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol2_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol3_value = current_pricing.try_get_dwallet_pricing_value(0, option::none(), 3);
-    assert_eq!(protocol3_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol3_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol3_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol3_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol4_value = current_pricing.try_get_dwallet_pricing_value(0, option::none(), 4);
-    assert_eq!(protocol4_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol4_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol4_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol4_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol5_value = current_pricing.try_get_dwallet_pricing_value(0, option::some(0), 5);
-    assert_eq!(protocol5_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol5_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol5_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol5_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol6_value = current_pricing.try_get_dwallet_pricing_value(0, option::some(0), 6);
-    assert_eq!(protocol6_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol6_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol6_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol6_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol7_value = current_pricing.try_get_dwallet_pricing_value(0, option::some(0), 7);
-    assert_eq!(protocol7_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol7_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol7_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol7_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-
-    let protocol8_value = current_pricing.try_get_dwallet_pricing_value(0, option::some(0), 8);
-    assert_eq!(protocol8_value.borrow().consensus_validation_ika(), expected_pricing_value);
-    assert_eq!(protocol8_value.borrow().computation_ika(), expected_pricing_value);
-    assert_eq!(protocol8_value.borrow().gas_fee_reimbursement_sui(), expected_pricing_value);
-    assert_eq!(
-        protocol8_value.borrow().gas_fee_reimbursement_sui_for_system_calls(),
-        expected_pricing_value,
-    );
-}
-
-#[allow(lint(self_transfer))]
-public fun perform_dwallet_dkg_first_round(
-    runner: &mut TestRunner,
-    validators: &mut vector<TestValidator>,
-    sender: address,
-) {
-    let epoch = runner.epoch();
-    runner.tx!(sender, |system, dwallet_2pc_mpc_coordinator, _clock, ctx| {
-        let dwallet_network_encryption_key_id = system.dwallet_2pc_mpc_coordinator_network_encryption_key_ids()[
-            0,
-        ];
-        let mut payment_ika = ika_test_utils::mint_ika(1_000, ctx);
-        let mut payment_sui = ika_test_utils::mint_sui(1_000, ctx);
-        let session_identifier = dwallet_2pc_mpc_coordinator.register_session_identifier(
-            ctx.fresh_object_address().to_bytes(),
-            ctx,
-        );
-        let dwallet_cap = dwallet_2pc_mpc_coordinator.request_dwallet_dkg_first_round(
-            dwallet_network_encryption_key_id,
-            0,
-            session_identifier,
-            &mut payment_ika,
-            &mut payment_sui,
-            ctx,
-        );
-
-        let next_checkpoint_sequence_number = dwallet_2pc_mpc_coordinator
-            .last_processed_checkpoint_sequence_number()
-            .map!(|x| x + 1)
-            .destroy_or!(0);
-        let last_session_sequence_number = dwallet_2pc_mpc_coordinator.last_session_sequence_number();
-        let dwallet_network_encryption_key_dkg_message = dwallet_checkpoint::dkg_first_round_output(
-            dwallet_cap.dwallet_id().to_bytes(),
-            x"",
-            false,
-            last_session_sequence_number,
-        );
-        let dwallet_checkpoint_message = dwallet_checkpoint::dwallet_checkpoint_message(
-            epoch,
-            next_checkpoint_sequence_number,
-            0,
-            vector[dwallet_network_encryption_key_dkg_message],
-        );
-        let dwallet_checkpoint_message_bytes = dwallet_checkpoint::dwallet_checkpoint_message_bytes(
-            dwallet_checkpoint_message,
-        );
-        let dwallet_checkpoint_message_intent = dwallet_checkpoint::dwallet_checkpoint_message_intent(
-            dwallet_checkpoint_message_bytes,
-            epoch,
-        );
-        let (signature, members_bitmap) = test_validator::sign(
-            validators,
-            dwallet_checkpoint_message_intent,
-        );
-
-        let reimbursement = dwallet_2pc_mpc_coordinator.process_checkpoint_message_by_quorum(
-            signature,
-            members_bitmap,
-            dwallet_checkpoint_message_bytes,
-            x"",
-            x"",
-            x"",
-            ctx,
-        );
-
-        coin::burn_for_testing(reimbursement);
-
-        transfer::public_transfer(dwallet_cap, ctx.sender());
-        transfer::public_transfer(payment_ika, ctx.sender());
-        transfer::public_transfer(payment_sui, ctx.sender());
+    runner.tx!(admin, |system, clock, ctx| {
+        let advance_epoch_approver = system.initiate_advance_epoch(clock);
+        system.advance_epoch(advance_epoch_approver, clock, ctx);
     });
 }

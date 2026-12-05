@@ -4,13 +4,18 @@
 #[allow(unused_mut_ref)]
 module ika_system::e2e_tests;
 
-use ika_system::{e2e_runner, test_utils};
-use std::unit_test::assert_eq;
+use ika_system::{e2e_runner, system_checkpoint, test_utils};
+use std::{type_name, unit_test::assert_eq};
 
 const HUNDRED_PERCENT_COMMISSION_RATE: u16 = 100_00; // 100.00% commission in bps
 
 const EPOCH_DURATION_MS: u64 = 24 * 60 * 60 * 1000; // 1 day
 const MID_CONFIGURATION_DELTA_MS: u64 = 24 * 60 * 60 * 1000 / 2; // 1 day / 2
+
+/// Stands in for a witness that approves advancing the epoch, like the dWallet
+/// coordinator, which pays the fees it collected during the epoch into the
+/// `AdvanceEpochApprover`.
+public struct FeeWitness has drop {}
 
 #[test]
 fun test_init_and_first_epoch_change() {
@@ -21,8 +26,6 @@ fun test_init_and_first_epoch_change() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
     assert!(runner.next_epoch_active_committee().is_none());
@@ -31,7 +34,6 @@ fun test_init_and_first_epoch_change() {
     // === start with mid epoch reconfiguration to get ready for advancing epoch ==
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
@@ -46,6 +48,7 @@ fun test_init_and_first_epoch_change() {
     // === check if epoch was changed as expected ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 
@@ -72,8 +75,6 @@ fun test_stake_after_committee_selection() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
     let admin = runner.admin();
@@ -82,49 +83,41 @@ fun test_stake_after_committee_selection() {
     // === start with mid epoch reconfiguration to get ready for advancing epoch ==
 
     runner.increment_timestamp_ms(MID_CONFIGURATION_DELTA_MS);
-    runner.tx!(admin, |system, dwallet_2pc_mpc_coordinator, clock, ctx| {
-        system.request_reconfig_mid_epoch(dwallet_2pc_mpc_coordinator, clock, ctx);
+    runner.tx!(admin, |system, clock, _ctx| {
+        system.initiate_mid_epoch_reconfiguration(clock);
     });
 
     // === add stake to excluded validator ===
 
-    runner.tx!(
-        excluded_validator.sui_address(),
-        |system, _dwallet_2pc_mpc_coordinator, _clock, ctx| {
-            let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
-                excluded_validator.name(),
-                excluded_validator.protocol_pubkey_bytes(),
-                excluded_validator.network_pubkey_bytes(),
-                excluded_validator.consensus_pubkey_bytes(),
-                excluded_validator.mpc_data(ctx),
-                excluded_validator.create_proof_of_possession(),
-                excluded_validator.network_address(),
-                excluded_validator.p2p_address(),
-                excluded_validator.consensus_address(),
-                excluded_validator.commission_rate(),
-                excluded_validator.metadata(),
-                ctx,
-            );
-            excluded_validator.set_validator_cap(cap);
-            excluded_validator.set_validator_operation_cap(operation_cap);
-            excluded_validator.set_validator_commission_cap(commission_cap);
-            let coin = test_utils::mint_inku(excluded_validator.stake_amount(), ctx);
-            let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
-            excluded_validator.staked_ika().push_back(staked_ika);
-            system.request_add_validator(excluded_validator.cap());
-        },
-    );
-
-    // === complete reconfiguration ===
-
-    runner.perform_network_encryption_key_reconfiguration(&mut validators);
-
-    runner.perform_default_pricing_calculation_votes();
+    runner.tx!(excluded_validator.sui_address(), |system, _clock, ctx| {
+        let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
+            excluded_validator.name(),
+            excluded_validator.protocol_pubkey_bytes(),
+            excluded_validator.network_pubkey_bytes(),
+            excluded_validator.consensus_pubkey_bytes(),
+            excluded_validator.mpc_data(ctx),
+            excluded_validator.create_proof_of_possession(),
+            excluded_validator.network_address(),
+            excluded_validator.p2p_address(),
+            excluded_validator.consensus_address(),
+            excluded_validator.commission_rate(),
+            excluded_validator.metadata(),
+            ctx,
+        );
+        excluded_validator.set_validator_cap(cap);
+        excluded_validator.set_validator_operation_cap(operation_cap);
+        excluded_validator.set_validator_commission_cap(commission_cap);
+        let coin = test_utils::mint_inku(excluded_validator.stake_amount(), ctx);
+        let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
+        excluded_validator.staked_ika().push_back(staked_ika);
+        system.request_add_validator(excluded_validator.cap());
+    });
 
     // === advance clock and change epoch ===
     // === check if epoch was changed as expected ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 
@@ -141,13 +134,13 @@ fun test_stake_after_committee_selection() {
     // === perform another mid epoch reconfiguration ===
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
     // === advance epoch ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 
@@ -167,13 +160,13 @@ fun test_stake_after_committee_selection() {
     // === perform mid epoch reconfiguration ===
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
     // === advance epoch ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 
@@ -191,58 +184,6 @@ fun test_stake_after_committee_selection() {
     runner.destroy();
 }
 
-#[test]
-fun validator_voting_parameters() {
-    let (mut runner, mut validators) = e2e_runner::setup_default_test_runner_and_validators();
-
-    e2e_runner::initialize_committee_for_epoch_one(
-        &mut runner,
-        &mut validators,
-        option::none(),
-        option::none(),
-        option::none(),
-        option::none(),
-    );
-
-    // 10 validators, we'll set consensus_validation_ika, computation_ika, gas_fee_reimbursement_sui and gas_fee_reimbursement_sui_for_system_calls
-    // to 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000 for all protocols.
-    let mut i = 1;
-    validators.do_mut!(|validator| {
-        runner.tx!(validator.sui_address(), |system, dwallet_2pc_mpc_coordinator, _clock, _ctx| {
-            let pricing = test_utils::create_pricing_for_default_protocols(i * 1000);
-            system.set_pricing_vote(
-                dwallet_2pc_mpc_coordinator,
-                pricing,
-                validator.operation_cap(),
-            );
-
-            i = i + 1;
-        });
-    });
-
-    assert_eq!(runner.epoch(), 1);
-
-    // === perform mid epoch reconfiguration ===
-
-    runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
-        option::none(),
-    );
-
-    // === advance epoch ===
-
-    runner.perform_advance_epoch(
-        option::none(),
-    );
-
-    assert_eq!(runner.epoch(), 2);
-
-    e2e_runner::assert_pricing_values_for_default_protocols(&mut runner, 7000);
-
-    validators.destroy!(|validator| validator.destroy());
-    runner.destroy();
-}
-
 #[test, expected_failure(abort_code = ika_system::system_inner::EHaveNotReachedMidEpochTime)]
 fun test_mid_epoch_reconfiguration_too_soon_fail() {
     let (mut runner, mut validators) = e2e_runner::setup_default_test_runner_and_validators();
@@ -252,13 +193,10 @@ fun test_mid_epoch_reconfiguration_too_soon_fail() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
     // One millisecond before mid epoch reconfiguration can be performed
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::some(MID_CONFIGURATION_DELTA_MS - 1),
     );
 
@@ -274,17 +212,15 @@ fun test_advance_epoch_too_soon_fail() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
     // One millisecond before advance epoch can be performed
     runner.perform_advance_epoch(
+        &validators,
         option::some(EPOCH_DURATION_MS - MID_CONFIGURATION_DELTA_MS - 1),
     );
 
@@ -297,48 +233,59 @@ fun test_epoch_change_with_rewards_and_commission() {
 
     validators.do_mut!(|validator| validator.set_commission_rate(HUNDRED_PERCENT_COMMISSION_RATE));
 
-    let pricing = test_utils::create_pricing_for_default_protocols(5000);
-
     e2e_runner::initialize_committee_for_epoch_one(
         &mut runner,
         &mut validators,
         option::none(),
         option::none(),
-        option::some(pricing),
-        option::none(),
     );
 
     let admin = runner.admin();
 
-    // === perform dkg first round to add rewards ===
+    // === register a witness that pays fees in when it approves the epoch advance ===
 
-    runner.perform_dwallet_dkg_first_round(&mut validators, admin);
+    let fee_witness_type = type_name::with_original_ids<FeeWitness>().into_string().to_string();
+    runner.submit_system_checkpoint(
+        &validators,
+        vector[
+            system_checkpoint::set_or_remove_witness_approving_advance_epoch(
+                fee_witness_type,
+                false,
+            ),
+        ],
+    );
 
     // === perform mid epoch reconfiguration ===
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
-    // === advance epoch ===
+    // === advance epoch, with the witness paying 10,000 INKU of fees ===
 
-    runner.perform_advance_epoch(
-        option::none(),
-    );
+    runner.send_end_of_publish(&validators);
+    runner.increment_timestamp_ms(EPOCH_DURATION_MS - MID_CONFIGURATION_DELTA_MS);
+    runner.tx!(admin, |system, clock, ctx| {
+        let mut advance_epoch_approver = system.initiate_advance_epoch(clock);
+        advance_epoch_approver.approve_advance_epoch_by_witness(
+            FeeWitness {},
+            test_utils::mint_inku_balance(10_000),
+        );
+        system.advance_epoch(advance_epoch_approver, clock, ctx);
+    });
 
     assert_eq!(runner.epoch(), 2);
 
     // === check rewards for each validator ===
     // stake subsidy is 10% of the total supply: 10,000,000,000 (IKA) * 1,000,000,000 (INKU/IKA) * 10% = 1,000,000,000,000,000,000 INKU
     // 1,000,000,000,000,000,000 INKU / 365 days = 2,739,726,027,397,260 INKU per day (epoch)
-    // 2,739,726,027,397,260 INKU / 10 validators = 27,3972,602,739,726 INKU per validator per day (epoch)
-    // From payment we get 5,000 INKU (consensus validation) + 5,000 INKU (computation) = 10,000 INKU total
+    // 2,739,726,027,397,260 INKU / 10 validators = 273,972,602,739,726 INKU per validator per day (epoch)
+    // The witness paid 10,000 INKU of fees
     // 10,000 INKU / 10 validators = 1,000 INKU per validator
-    // each validator is getting 27,3972,602,739,726 INKU from stake subsidy and 1,000 INKU from payment in rewards
-    // in total 27,3972,602,740,726 INKU for each validator
+    // each validator is getting 273,972,602,739,726 INKU from stake subsidy and 1,000 INKU from fees in rewards
+    // in total 273,972,602,740,726 INKU for each validator
     validators.do_mut!(|validator| {
-        runner.tx!(validator.sui_address(), |system, _dwallet_2pc_mpc_coordinator, _clock, ctx| {
+        runner.tx!(validator.sui_address(), |system, _clock, ctx| {
             let commission = system.collect_commission(
                 validator.commission_cap(),
                 option::none(),
@@ -364,20 +311,18 @@ fun test_update_validator_metadata() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
     let validator = &mut validators[0];
 
-    runner.tx!(validator.sui_address(), |system, _dwallet_2pc_mpc_coordinator, _clock, _ctx| {
+    runner.tx!(validator.sui_address(), |system, _clock, _ctx| {
         let mut metadata = system.validator_metadata(validator.validator_id());
         metadata.set_description(b"Ika Chan".to_string());
         metadata.set_project_url(b"https://chan.ika.xyz/".to_string());
         system.set_validator_metadata(metadata, validator.operation_cap());
     });
 
-    runner.tx!(validator.sui_address(), |system, _dwallet_2pc_mpc_coordinator, _clock, _ctx| {
+    runner.tx!(validator.sui_address(), |system, _clock, _ctx| {
         let metadata = system.validator_metadata(validator.validator_id());
         assert_eq!(metadata.description(), b"Ika Chan".to_string());
         assert_eq!(metadata.project_url(), b"https://chan.ika.xyz/".to_string());
@@ -394,7 +339,7 @@ fun test_register_invalid_pop_signer() {
     let pop = validators[1].create_proof_of_possession();
     let validator = &mut validators[0];
     // Test fails here
-    runner.tx_for_initialization!(validator.sui_address(), |system, _clock, ctx| {
+    runner.tx!(validator.sui_address(), |system, _clock, ctx| {
         let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
             validator.name(),
             validator.protocol_pubkey_bytes(),
@@ -428,46 +373,41 @@ fun withdraw_rewards_before_joining_committee() {
         &mut validators,
         option::none(),
         option::none(),
-        option::none(),
-        option::none(),
     );
 
-    runner.tx!(
-        excluded_validator.sui_address(),
-        |system, _dwallet_2pc_mpc_coordinator, _clock, ctx| {
-            let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
-                excluded_validator.name(),
-                excluded_validator.protocol_pubkey_bytes(),
-                excluded_validator.network_pubkey_bytes(),
-                excluded_validator.consensus_pubkey_bytes(),
-                excluded_validator.mpc_data(ctx),
-                excluded_validator.create_proof_of_possession(),
-                excluded_validator.network_address(),
-                excluded_validator.p2p_address(),
-                excluded_validator.consensus_address(),
-                excluded_validator.commission_rate(),
-                excluded_validator.metadata(),
-                ctx,
-            );
-            excluded_validator.set_validator_cap(cap);
-            excluded_validator.set_validator_operation_cap(operation_cap);
-            excluded_validator.set_validator_commission_cap(commission_cap);
-            let coin = test_utils::mint_inku(1_000_000_000, ctx);
-            let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
-            excluded_validator.staked_ika().push_back(staked_ika);
-        },
-    );
+    runner.tx!(excluded_validator.sui_address(), |system, _clock, ctx| {
+        let (cap, operation_cap, commission_cap) = system.request_add_validator_candidate(
+            excluded_validator.name(),
+            excluded_validator.protocol_pubkey_bytes(),
+            excluded_validator.network_pubkey_bytes(),
+            excluded_validator.consensus_pubkey_bytes(),
+            excluded_validator.mpc_data(ctx),
+            excluded_validator.create_proof_of_possession(),
+            excluded_validator.network_address(),
+            excluded_validator.p2p_address(),
+            excluded_validator.consensus_address(),
+            excluded_validator.commission_rate(),
+            excluded_validator.metadata(),
+            ctx,
+        );
+        excluded_validator.set_validator_cap(cap);
+        excluded_validator.set_validator_operation_cap(operation_cap);
+        excluded_validator.set_validator_commission_cap(commission_cap);
+        let coin = test_utils::mint_inku(1_000_000_000, ctx);
+        let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
+        excluded_validator.staked_ika().push_back(staked_ika);
+    });
 
     // === perform mid epoch reconfiguration ===
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
     // === advance epoch ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 
@@ -476,36 +416,30 @@ fun withdraw_rewards_before_joining_committee() {
     assert_eq!(bls_committee.members().length(), validators.length());
     validators.do_ref!(|validator| assert!(bls_committee.contains(&validator.validator_id())));
 
-    runner.tx!(
-        excluded_validator.sui_address(),
-        |system, _dwallet_2pc_mpc_coordinator, _clock, ctx| {
-            let coin = system.withdraw_stake(excluded_validator.staked_ika().pop_back(), ctx);
-            coin.burn_for_testing();
-        },
-    );
+    runner.tx!(excluded_validator.sui_address(), |system, _clock, ctx| {
+        let coin = system.withdraw_stake(excluded_validator.staked_ika().pop_back(), ctx);
+        coin.burn_for_testing();
+    });
 
     // === add stake to excluded validator again ===
 
-    runner.tx!(
-        excluded_validator.sui_address(),
-        |system, _dwallet_2pc_mpc_coordinator, _clock, ctx| {
-            let coin = test_utils::mint_inku(excluded_validator.stake_amount(), ctx);
-            let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
-            excluded_validator.staked_ika().push_back(staked_ika);
-            system.request_add_validator(excluded_validator.cap());
-        },
-    );
+    runner.tx!(excluded_validator.sui_address(), |system, _clock, ctx| {
+        let coin = test_utils::mint_inku(excluded_validator.stake_amount(), ctx);
+        let staked_ika = system.request_add_stake(coin, excluded_validator.validator_id(), ctx);
+        excluded_validator.staked_ika().push_back(staked_ika);
+        system.request_add_validator(excluded_validator.cap());
+    });
 
     // === perform mid epoch reconfiguration ===
 
     runner.perform_mid_epoch_reconfiguration(
-        &mut validators,
         option::none(),
     );
 
     // === advance epoch ===
 
     runner.perform_advance_epoch(
+        &validators,
         option::none(),
     );
 

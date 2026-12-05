@@ -17,3 +17,11 @@ fun init(ctx: &mut TxContext) {
     };
     transfer::transfer(system_object_cap, tx_context::sender(ctx));
 }
+
+// === Test Functions ===
+
+#[test_only]
+/// Runs the module initializer, which transfers a `SystemObjectCap` to the sender.
+public fun init_for_testing(ctx: &mut TxContext) {
+    init(ctx);
+}

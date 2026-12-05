@@ -3,10 +3,10 @@
 
 module ika_system::test_validator;
 
+use ika_common::validator_cap::{ValidatorCap, ValidatorOperationCap, ValidatorCommissionCap};
 use ika_system::{
     staked_ika::StakedIka,
     test_utils,
-    validator_cap::{ValidatorCap, ValidatorOperationCap, ValidatorCommissionCap},
     validator_info,
     validator_metadata::{Self, ValidatorMetadata}
 };
@@ -199,7 +199,7 @@ public fun test_validators(num_validators: u64): vector<TestValidator> {
             validator_operation_cap: option::none(),
             validator_commission_cap: option::none(),
             stake_amount: option::none(),
-            staked_ika: vector::empty(),
+            staked_ika: vector[],
         }
     })
 }
