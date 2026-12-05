@@ -5,24 +5,25 @@
 module ika_system::test_utils;
 
 use ika::ika::IKA;
+use ika_common::{
+    bls_committee::{Self, BlsCommittee},
+    system_object_cap::SystemObjectCap,
+    validator_cap::{ValidatorCap, ValidatorOperationCap, ValidatorCommissionCap}
+};
 use ika_system::{
-    bls_committee,
-    dwallet_pricing::{Self, DWalletPricing},
     ika_test_context::{Self, IkaTestContext},
-    mpc_data,
     system_inner::SystemInner,
     validator::{Self, Validator},
-    validator_cap::{ValidatorCap, ValidatorOperationCap, ValidatorCommissionCap},
     validator_info,
     validator_metadata::{Self, ValidatorMetadata}
 };
 use std::string::String;
 use sui::{
-    address::from_u256,
     balance::{Self, Balance},
     bls12381::{Self, bls12381_min_pk_verify, g1_to_uncompressed_g1},
     coin::{Self, Coin, TreasuryCap},
-    sui::SUI
+    sui::SUI,
+    table_vec::{Self, TableVec}
 };
 
 /// Debug macro for pretty printing values.
@@ -112,17 +113,20 @@ public fun epoch(self: &ContextRunner): u64 { self.epoch }
 public fun is_committee_selected(self: &ContextRunner): bool { self.committee_selected }
 
 /// Returns the current context and the transaction context.
+#[allow(lint(uncallable_function))]
 public fun current(self: &mut ContextRunner): (IkaTestContext, &mut TxContext) {
     (itctx(self.epoch, self.committee_selected), &mut self.ctx)
 }
 
 /// Selects committee.
+#[allow(lint(uncallable_function))]
 public fun select_committee(self: &mut ContextRunner): (IkaTestContext, &mut TxContext) {
     self.committee_selected = true;
     (itctx(self.epoch, self.committee_selected), &mut self.ctx)
 }
 
 /// Advances the epoch by one.
+#[allow(lint(uncallable_function))]
 public fun next_epoch(self: &mut ContextRunner): (IkaTestContext, &mut TxContext) {
     self.committee_selected = false;
     self.epoch = self.epoch + 1;
@@ -259,6 +263,7 @@ public fun commission_rate(mut self: ValidatorBuilder, commission_rate: u16): Va
 public fun build(
     self: ValidatorBuilder,
     itctx: &IkaTestContext,
+    system_object_cap: &SystemObjectCap,
     ctx: &mut TxContext,
 ): (Validator, ValidatorCap, ValidatorOperationCap, ValidatorCommissionCap) {
     let ValidatorBuilder {
@@ -285,12 +290,12 @@ public fun build(
         &protocol_key_bytes,
     );
 
-    let mpc_data_bytes = mpc_data_bytes.destroy_with_default(
-        x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
+    let mpc_data = mpc_data_table(
+        mpc_data_bytes.destroy_with_default(
+            x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
+        ),
+        ctx,
     );
-
-    let mut mpc_data = mpc_data::empty(ctx);
-    mpc_data.add_public_key_and_proof(mpc_data_bytes, mpc_data_bytes);
 
     validator::new(
         itctx.epoch(),
@@ -302,13 +307,14 @@ public fun build(
         consensus_pubkey_bytes.destroy_with_default(
             x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
         ),
-        mpc_data.finish(ctx),
+        mpc_data,
         proof_of_possession_bytes,
         network_address.destroy_with_default(b"/ip4/127.0.0.1/tcp/8080/http".to_string()),
         p2p_address.destroy_with_default(b"/ip4/127.0.0.1/udp/8084".to_string()),
         consensus_address.destroy_with_default(b"/ip4/127.0.0.1/udp/8081".to_string()),
         commission_rate.destroy_with_default(0),
         metadata.destroy_with_default(validator_metadata::default()),
+        system_object_cap,
         ctx,
     )
 }
@@ -343,12 +349,12 @@ public fun register(
         &protocol_key_bytes,
     );
 
-    let mpc_data_bytes = mpc_data_bytes.destroy_with_default(
-        x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
+    let mpc_data = mpc_data_table(
+        mpc_data_bytes.destroy_with_default(
+            x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
+        ),
+        ctx,
     );
-
-    let mut mpc_data = mpc_data::empty(ctx);
-    mpc_data.add_public_key_and_proof(mpc_data_bytes, mpc_data_bytes);
 
     inner.request_add_validator_candidate(
         name.destroy_with_default(b"pool".to_string()),
@@ -359,7 +365,7 @@ public fun register(
         consensus_pubkey_bytes.destroy_with_default(
             x"0e2b273530a00de66c9727c40f48be985da684286983f398ef7695b8a44677ab",
         ),
-        mpc_data.finish(ctx),
+        mpc_data,
         proof_of_possession_bytes,
         network_address.destroy_with_default(b"/ip4/127.0.0.1/tcp/8080/http".to_string()),
         p2p_address.destroy_with_default(b"/ip4/127.0.0.1/udp/8084".to_string()),
@@ -368,6 +374,13 @@ public fun register(
         metadata.destroy_with_default(validator_metadata::default()),
         ctx,
     )
+}
+
+/// Wraps the MPC data bytes in the `TableVec` a validator registers with.
+public fun mpc_data_table(mpc_data_bytes: vector<u8>, ctx: &mut TxContext): TableVec<vector<u8>> {
+    let mut mpc_data = table_vec::empty(ctx);
+    mpc_data.push_back(mpc_data_bytes);
+    mpc_data
 }
 
 // === BLS Helpers ===
@@ -424,7 +437,7 @@ public fun bls_aggregate_sigs(signatures: &vector<vector<u8>>): vector<u8> {
 
 /// Test committee with one committee member, using
 /// `test_utils::bls_sk_for_testing()` as secret key.
-public fun new_bls_committee_for_testing(): bls_committee::BlsCommittee {
+public fun new_bls_committee_for_testing(): BlsCommittee {
     let validator_id = tx_context::dummy().fresh_object_address().to_id();
     let sk = bls_sk_for_testing();
     let pub_key = bls12381::g1_from_bytes(&bls_min_pk_from_sk(&sk));
@@ -440,7 +453,7 @@ public fun new_bls_committee_for_testing(): bls_committee::BlsCommittee {
 public fun new_bls_committee_with_multiple_members_for_testing(
     num_members: u64,
     tx_context: &mut TxContext,
-): bls_committee::BlsCommittee {
+): BlsCommittee {
     let keys = bls_secret_keys_for_testing(num_members);
     let members = keys.map!(|sk| {
         let pub_key = bls12381::g1_from_bytes(&bls_min_pk_from_sk(&sk));
@@ -467,22 +480,6 @@ public fun signers_to_bitmap(signers: &vector<u16>): vector<u8> {
     });
     bitmap.push_back(next_byte);
     bitmap
-}
-
-// === Pricing Helpers ===
-
-public fun create_pricing_for_default_protocols(value: u64): DWalletPricing {
-    let mut pricing = dwallet_pricing::empty();
-    pricing.insert_or_update_dwallet_pricing(0, option::none(), 0, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::none(), 1, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::none(), 2, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::none(), 3, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::none(), 4, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::some(0), 5, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::some(0), 6, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::some(0), 7, value, value, value, value);
-    pricing.insert_or_update_dwallet_pricing(0, option::some(0), 8, value, value, value, value);
-    pricing
 }
 
 // === Unit Tests ===

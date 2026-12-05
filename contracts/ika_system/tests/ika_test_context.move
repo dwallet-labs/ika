@@ -5,7 +5,7 @@
 /// state of the system. For testing and readability of signatures.
 module ika_system::ika_test_context;
 
-use ika_system::bls_committee::BlsCommittee;
+use ika_common::bls_committee::BlsCommittee;
 
 /// Represents the current values in the Ika system. Helps to
 /// allow for easier testing.
