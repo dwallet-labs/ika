@@ -81,18 +81,18 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 # Stable curve crates independently use the registry crypto-bigint 0.7.5.
 crypto-bigint = { git = "https://github.com/ycscaly/crypto-bigint.git", rev = "c6a32050", default-features = false, features = ["serde"] }
 
-mpc = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"}
-proof = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"}
+mpc = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"}
+proof = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"}
 # NOTE: the `parallel` (rayon) feature on class_groups/twopc_mpc is enabled per
 # crate under `[target.'cfg(not(msim))'.dependencies]` (see dwallet-classgroups-types
 # and ika-core), NOT here — workspace-dependency features are inherited regardless of
 # cfg, so enabling `parallel` here would leak rayon into `cargo simtest` (cfg msim),
 # whose rayon workers have no msim node context and break determinism / panic.
-class_groups = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3", features = ["threshold"] }
-commitment = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3" }
-twopc_mpc = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"}
-group = { git = "https://github.com/dwallet-labs/inkrypto", features = ["os_rng"], rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"}
-homomorphic_encryption = { git = "https://github.com/dwallet-labs/inkrypto", rev = "8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"}
+class_groups = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3", features = ["threshold"] }
+commitment = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3" }
+twopc_mpc = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"}
+group = { git = "https://github.com/dwallet-labs/inkrypto", features = ["os_rng"], rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"}
+homomorphic_encryption = { git = "https://github.com/dwallet-labs/inkrypto", rev = "dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"}
 
 k256 = { version = "0.14.0", default-features = false }
 p256 = { version = "0.14.0", default-features = false }
