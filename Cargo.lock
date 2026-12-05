@@ -3399,7 +3399,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 [[package]]
 name = "class_groups"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "bcs 0.1.6",
  "commitment",
@@ -3521,7 +3521,7 @@ dependencies = [
 [[package]]
 name = "commitment"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=c6a32050)",
  "group 0.2.0",
@@ -6206,7 +6206,7 @@ dependencies = [
 [[package]]
 name = "group"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "blake2b_simd",
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=8aabcee553b25f9f619722391de33edbe2f7412c)",
@@ -6533,7 +6533,7 @@ dependencies = [
 [[package]]
 name = "homomorphic_encryption"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "criterion",
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=c6a32050)",
@@ -8479,7 +8479,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 [[package]]
 name = "maurer"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "commitment",
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=c6a32050)",
@@ -9654,7 +9654,7 @@ dependencies = [
 [[package]]
 name = "mpc"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "aead 0.5.2",
  "bcs 0.1.6",
@@ -11377,7 +11377,7 @@ dependencies = [
 [[package]]
 name = "proof"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "commitment",
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=c6a32050)",
@@ -11394,7 +11394,7 @@ dependencies = [
 [[package]]
 name = "proof_aggregation"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "commitment",
  "crypto-bigint 0.7.0-rc.9 (git+https://github.com/ycscaly/crypto-bigint.git?rev=c6a32050)",
@@ -17460,7 +17460,7 @@ dependencies = [
 [[package]]
 name = "twopc_mpc"
 version = "0.2.0"
-source = "git+https://github.com/dwallet-labs/inkrypto?rev=8347fd40eb8d95ee6a1f59a0813381b3d81f62c3#8347fd40eb8d95ee6a1f59a0813381b3d81f62c3"
+source = "git+https://github.com/dwallet-labs/inkrypto?rev=dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3#dd89cfb5e8c0cbf1578bae27c87dd45244dc72b3"
 dependencies = [
  "class_groups",
  "commitment",
