@@ -1,11 +1,18 @@
 name: Labeler
 
+# `pull_request`, not `pull_request_target`: GitHub's default Actions policy
+# blocks `pull_request_target` on public repositories (enforced 2026-12-02),
+# which made every Labeler run end in `startup_failure`. Labeling needs no
+# secrets and no PR code, so the plain event is enough.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 jobs:
   label:
+    # Fork PRs get a read-only GITHUB_TOKEN on `pull_request`, so labeling
+    # them would fail; skip instead of reporting a red check.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
