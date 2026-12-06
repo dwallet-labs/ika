@@ -472,7 +472,12 @@ impl OcsVerifiedReader {
             // state, not an untrusted relay memo). Accepts a slightly-stale (but
             // verified, monotonic) anchor when the pusher is behind — strictly
             // better than the alternative, which is the executor wedging forever.
-            Err(TransportError::NotFound(reason)) if self.cache_first => {
+            // Sui 1.85.1 and later answer the pruned read with `OutOfRange`
+            // and the reason `BELOW_EARLIEST_AVAILABLE`, which the gRPC
+            // client maps to `BelowEarliestAvailable`; it is the same answer
+            // as `NotFound`.
+            Err(error) if self.cache_first && error.is_not_found_or_below_earliest_available() => {
+                let reason = error.to_string();
                 let fallback = self.peer_fallback.as_ref();
                 if let Some(hit) = self.cache_fallback(id) {
                     // Served at once, as without the fallback. A snapshot at
@@ -512,7 +517,7 @@ impl OcsVerifiedReader {
                         PeerWait::Never => fallback.refresh_in_background(id),
                     }
                 }
-                return Err(ReaderError::Transport(TransportError::NotFound(reason)));
+                return Err(ReaderError::Transport(error));
             }
             Err(e) => return Err(e.into()),
         };
@@ -2827,6 +2832,144 @@ mod tests {
             err,
             ReaderError::Transport(TransportError::NotFound(_))
         ));
+    }
+
+    /// A provider whose object read always fails with the given error.
+    struct FailingProvider(TransportError);
+
+    #[async_trait]
+    impl ProofProvider for FailingProvider {
+        async fn verified_object(
+            &self,
+            _id: ObjectID,
+        ) -> Result<VerifiedObjectResponse, TransportError> {
+            Err(self.0.clone())
+        }
+        async fn batch_verified_objects(
+            &self,
+            _ids: &[ObjectID],
+        ) -> Result<BatchVerifiedObjectsResponse, TransportError> {
+            unreachable!("batch not exercised by the fallback tests")
+        }
+        async fn verified_dynamic_fields_page(
+            &self,
+            _request: VerifiedDynamicFieldsPageRequest,
+        ) -> Result<VerifiedDynamicFieldsPageResponse, TransportError> {
+            unreachable!("bag not exercised by the fallback tests")
+        }
+    }
+
+    /// A cache-first reader over `provider` holding a committee-verified
+    /// snapshot of `id` at version 5, with the staleness tripwire tripped so
+    /// a read goes to the provider.
+    fn reader_with_cached_snapshot(
+        provider: FailingProvider,
+        id: ObjectID,
+    ) -> (tempfile::TempDir, Arc<OcsMetrics>, OcsVerifiedReader) {
+        let (committee, keys) = SuiCommittee::new_simple_test_committee();
+        let dir = tempfile::tempdir().unwrap();
+        let tables = Arc::new(AuthorityPerpetualTables::open(dir.path(), None));
+        let committees = Arc::new(
+            CommitteeStore::open(tables, Some(CommitteeBootstrap::Genesis(committee.clone())))
+                .unwrap(),
+        );
+        let metrics = OcsMetrics::new_for_testing();
+        let reader = OcsVerifiedReader::new(
+            Arc::new(provider),
+            committees,
+            metrics.clone(),
+            None,
+            Arc::new(VerifiedStateCache::new()),
+            true,      // cache_first (sui-state-direct)
+            Some(100), // staleness bound
+        );
+        let obj = test_object(id, 5, address_owner(0x02));
+        let (summary, proof) = sign_inclusion(&committee, &keys, 42, &[&obj], &obj);
+        let entry = VerifiedObjectEntry {
+            object: obj,
+            checkpoint_seq: 42,
+            proof,
+            dynamic_field_name_type: String::new(),
+            dynamic_field_name_bcs: Vec::new(),
+        };
+        reader.cache.absorb_entries(&summary, &[entry]);
+        reader.note_upstream_head(1000);
+        (dir, metrics, reader)
+    }
+
+    /// Sui 1.85.1 and later answer a pruned defining checkpoint or
+    /// transaction with `OutOfRange` and the reason
+    /// `BELOW_EARLIEST_AVAILABLE`, which reaches the reader as
+    /// `BelowEarliestAvailable`. A cache-first reader serves the cached
+    /// snapshot for it, as for `NotFound`. With nothing cached, the
+    /// provider's error comes back unchanged.
+    ///
+    /// Fault: match only `TransportError::NotFound` in the reader's fallback
+    /// arm again; the read then fails with `BelowEarliestAvailable` and this
+    /// test fails.
+    #[tokio::test]
+    async fn sui_below_earliest_available_answer_falls_back_to_the_cached_snapshot() {
+        let id = ObjectID::from_single_byte(0x55);
+        let (_dir, metrics, reader) = reader_with_cached_snapshot(
+            FailingProvider(TransportError::BelowEarliestAvailable(
+                "requested data below earliest available; lowest available checkpoint is \
+                 251000000"
+                    .into(),
+            )),
+            id,
+        );
+
+        let got = reader.verified_object(id).await.expect(
+            "fallback serves the cached snapshot for Sui's below-earliest-available answer",
+        );
+        assert_eq!(got.object.id(), id);
+        assert_eq!(got.object.version(), SequenceNumber::from(5u64));
+        assert_eq!(
+            metrics
+                .cache_read_total
+                .with_label_values(&["fallback"])
+                .get(),
+            1
+        );
+
+        let absent = ObjectID::from_single_byte(0x66);
+        let err = reader.verified_object(absent).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ReaderError::Transport(TransportError::BelowEarliestAvailable(_))
+            ),
+            "with nothing cached the provider's answer comes back unchanged, got {err:?}"
+        );
+    }
+
+    /// tonic's decode-limit refusal is `TooLarge`, not a pruned answer: the
+    /// reader does not serve the cached snapshot for it.
+    ///
+    /// Fault: accept `TooLarge` as pruned in the reader's fallback arm; the
+    /// snapshot is then served and this test fails.
+    #[tokio::test]
+    async fn decode_limit_refusal_does_not_fall_back_to_the_cached_snapshot() {
+        let id = ObjectID::from_single_byte(0x55);
+        let (_dir, metrics, reader) = reader_with_cached_snapshot(
+            FailingProvider(TransportError::TooLarge(
+                "Error, decoded message length too large".into(),
+            )),
+            id,
+        );
+
+        let err = reader.verified_object(id).await.unwrap_err();
+        assert!(
+            matches!(err, ReaderError::Transport(TransportError::TooLarge(_))),
+            "got {err:?}"
+        );
+        assert_eq!(
+            metrics
+                .cache_read_total
+                .with_label_values(&["fallback"])
+                .get(),
+            0
+        );
     }
 
     /// The singleton anchors (System / DWalletCoordinator inner) are polled
