@@ -338,7 +338,15 @@ requires `end_of_epoch_data`, and installs the embedded `committee[head+1]`
 — the next committee is read out of the *verified* summary, never from a
 side fetch. The store is keyed by each committee's own `.epoch`, so the
 relay never chooses the install key. Only one ratchet runs at a time
-(concurrent callers coalesce).
+(concurrent callers coalesce). The other installers (the committee follower,
+the checkpoint pusher, the changeset receiver) do not wait for the ratchet,
+so one of them can install the same transition while the ratchet fetches
+it; the ratchet then counts the step as done only if the checkpoint it
+fetched is the end-of-epoch checkpoint of the epoch it asked for, verifies
+against that epoch's committee, and commits to exactly the committee already
+installed — a different committee is the hard error `ConflictingCommittee`,
+and a checkpoint of any other epoch, or one that is not end-of-epoch, stays
+`NotEndOfEpoch`.
 
 A pruned epoch boundary — the source answers `NotFound` for either the
 **epoch record** (`last_checkpoint_of_epoch(head)`, "Epoch N not found": a
