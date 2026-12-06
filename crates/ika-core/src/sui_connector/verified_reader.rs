@@ -35,7 +35,7 @@ use sui_types::messages_checkpoint::{
 };
 use sui_types::object::Object;
 
-use ika_sui_client::transport::{TransportError, dynamic_field_child_owned_by};
+use ika_sui_client::transport::{DynamicFieldsRead, TransportError, dynamic_field_child_owned_by};
 
 use ika_network::proof_provider::{
     ProofProvider, VerifiedDynamicFieldsPageRequest, VerifiedObjectResponse,
@@ -849,15 +849,52 @@ impl OcsVerifiedReader {
         page_size: Option<u32>,
         page_token: Option<Vec<u8>>,
     ) -> Result<VerifiedDynamicFieldsPage, ReaderError> {
+        self.read_dynamic_fields_page(
+            parent_id,
+            page_size,
+            page_token,
+            DynamicFieldsRead::SkipsAllowed,
+        )
+        .await
+    }
+
+    /// [`Self::verified_dynamic_fields_page`] for a collection that must be
+    /// read whole, such as a table stored in chunks: a provider's page that
+    /// left out a child it listed is an error, never a short page. Through
+    /// relays, the next relay is asked before the read fails.
+    pub async fn verified_dynamic_fields_page_whole(
+        &self,
+        parent_id: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+    ) -> Result<VerifiedDynamicFieldsPage, ReaderError> {
+        self.read_dynamic_fields_page(parent_id, page_size, page_token, DynamicFieldsRead::Whole)
+            .await
+    }
+
+    async fn read_dynamic_fields_page(
+        &self,
+        parent_id: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+        read: DynamicFieldsRead,
+    ) -> Result<VerifiedDynamicFieldsPage, ReaderError> {
         let started = std::time::Instant::now();
-        let resp = self
-            .provider
-            .verified_dynamic_fields_page(VerifiedDynamicFieldsPageRequest {
-                parent_id,
-                page_size,
-                page_token,
-            })
-            .await?;
+        let request = VerifiedDynamicFieldsPageRequest {
+            parent_id,
+            page_size,
+            page_token,
+        };
+        let resp = match read {
+            DynamicFieldsRead::SkipsAllowed => {
+                self.provider.verified_dynamic_fields_page(request).await?
+            }
+            DynamicFieldsRead::Whole => {
+                self.provider
+                    .verified_dynamic_fields_page_whole(request)
+                    .await?
+            }
+        };
         // Bound the response length BEFORE allocating / verifying. The serving
         // side clamps page size, but a byzantine peer can ignore its own cap, so
         // the consumer independently rejects an over-long page — capping both the

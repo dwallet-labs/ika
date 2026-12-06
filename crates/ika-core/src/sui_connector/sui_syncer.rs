@@ -1177,10 +1177,18 @@ where
                         },
                     )
                 } else {
+                    // The overlay below replaces the chain's DKG output with
+                    // the local copy whenever one exists, so the chain's DKG
+                    // table is read only when there is none.
+                    let local_network_dkg_public_output =
+                        network_key_blob_source.load_full().and_then(|source| {
+                            source.network_dkg_output_blob(&network_dec_key_shares.id)
+                        });
                     sui_client
-                        .get_network_encryption_key_with_full_data_by_epoch(
+                        .get_network_encryption_key_with_local_dkg_output(
                             &network_dec_key_shares,
                             current_epoch,
+                            local_network_dkg_public_output,
                         )
                         .await
                 };

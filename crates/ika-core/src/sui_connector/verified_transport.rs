@@ -26,7 +26,8 @@
 //!   children never flow through `get_object` — their only consumer is the
 //!   `BagEventPump`'s `verified_dynamic_fields_page` walk. The gRPC backend's high-level reads
 //!   (`get_system_inner`, `get_dwallet_coordinator_inner`, the table walks)
-//!   decompose into exactly `get_object` + `list_dynamic_fields` +
+//!   decompose into exactly `get_object` + `list_dynamic_fields` (or
+//!   `list_dynamic_fields_whole`, for a table stored in chunks) +
 //!   `batch_get_objects`, so layering the stock backend over this transport
 //!   yields verified high-level reads for free.
 //! - **chain metadata + checkpoints** (`get_chain_identifier`,
@@ -56,7 +57,7 @@ use ika_sui_client::transport::{
     DynamicFieldEntry, DynamicFieldPage, ExecutedTransaction, SuiTransport, TransportError,
 };
 
-use crate::sui_connector::verified_reader::OcsVerifiedReader;
+use crate::sui_connector::verified_reader::{OcsVerifiedReader, VerifiedDynamicFieldsPage};
 
 pub struct VerifiedSuiTransport {
     /// Verified object / dynamic-field reads (committee-checked per read).
@@ -81,6 +82,27 @@ impl VerifiedSuiTransport {
 
     fn read_err(e: impl std::fmt::Display) -> TransportError {
         TransportError::Network(format!("verified relay read failed: {e}"))
+    }
+
+    /// The listing of a verified page. The verified bag surface carries object
+    /// identity, not the field-name metadata. That's sufficient here: every
+    /// consumer of the backend's dynamic-field walk uses only `object_id` and
+    /// parses the field name out of the child object's own BCS contents
+    /// (`Field<u64, _>`).
+    fn listing(page: VerifiedDynamicFieldsPage) -> DynamicFieldPage {
+        let entries = page
+            .entries
+            .iter()
+            .map(|verified| DynamicFieldEntry {
+                object_id: verified.object.id(),
+                name_type: String::new(),
+                name_value_bcs: Vec::new(),
+            })
+            .collect();
+        DynamicFieldPage {
+            entries,
+            next_page_token: page.next_page_token,
+        }
     }
 }
 
@@ -164,28 +186,27 @@ impl SuiTransport for VerifiedSuiTransport {
         page_size: Option<u32>,
         page_token: Option<Vec<u8>>,
     ) -> Result<DynamicFieldPage, TransportError> {
-        let page = self
-            .reader
+        self.reader
             .verified_dynamic_fields_page(parent, page_size, page_token)
             .await
-            .map_err(Self::read_err)?;
-        // The verified bag surface carries object identity, not the field-name
-        // metadata. That's sufficient here: every consumer of the backend's
-        // dynamic-field walk uses only `object_id` and parses the field name
-        // out of the child object's own BCS contents (`Field<u64, _>`).
-        let entries = page
-            .entries
-            .iter()
-            .map(|verified| DynamicFieldEntry {
-                object_id: verified.object.id(),
-                name_type: String::new(),
-                name_value_bcs: Vec::new(),
-            })
-            .collect();
-        Ok(DynamicFieldPage {
-            entries,
-            next_page_token: page.next_page_token,
-        })
+            .map(Self::listing)
+            .map_err(Self::read_err)
+    }
+    /// A page that left out a child the relay listed is refused, so a table
+    /// stored in chunks is never joined with a hole: the mirror client asks
+    /// the next relay, and the read fails as `Network` when none has a
+    /// complete page.
+    async fn list_dynamic_fields_whole(
+        &self,
+        parent: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+    ) -> Result<DynamicFieldPage, TransportError> {
+        self.reader
+            .verified_dynamic_fields_page_whole(parent, page_size, page_token)
+            .await
+            .map(Self::listing)
+            .map_err(Self::read_err)
     }
 
     // -- transactions -------------------------------------------------------------------------
@@ -211,6 +232,13 @@ mod tests {
     use crate::sui_connector::committee_store::{CommitteeBootstrap, CommitteeStore};
     use crate::sui_connector::ocs_metrics::OcsMetrics;
     use crate::sui_connector::verified_state_cache::VerifiedStateCache;
+    use ika_sui_client::SuiClientInner;
+    use ika_sui_client::grpc_backend::GrpcSuiClient;
+    use ika_types::messages_dwallet_mpc::{
+        DWalletNetworkEncryptionKey, DWalletNetworkEncryptionKeyState,
+    };
+    use ika_types::sui::system_inner_v1::DWalletCoordinatorInnerV1;
+    use sui_types::collection_types::{Table, TableVec};
 
     /// A proof provider whose every read fails with a `Network` error. Lets us
     /// prove `get_object` / `batch_get_objects` map a reader-layer failure to a
@@ -690,6 +718,156 @@ mod tests {
         assert!(
             entry.name_value_bcs.is_empty(),
             "name_value_bcs is stripped to empty"
+        );
+    }
+
+    /// A page that left out a listed child is refused by the whole listing,
+    /// which the table walk of a peer-only node uses, and taken by the plain
+    /// listing.
+    ///
+    /// Fault: have `list_dynamic_fields_whole` call the reader's plain page
+    /// read; the `unwrap_err` then panics on an `Ok` value.
+    #[tokio::test]
+    async fn the_whole_listing_refuses_a_page_that_left_a_child_out() {
+        let (committee, _keys) = SuiCommittee::new_simple_test_committee();
+        let parent_id = ObjectID::from_single_byte(0x40);
+
+        let provider = Arc::new(MapProvider::new().with_bag(page_leaving_out_a_child()));
+        let (_dir, transport) = transport_over_with_committee(provider, committee.clone());
+        let error = transport
+            .list_dynamic_fields_whole(parent_id, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            network_message(error).contains("must be read whole"),
+            "the error says the collection must be read whole"
+        );
+
+        let provider = Arc::new(MapProvider::new().with_bag(page_leaving_out_a_child()));
+        let (_dir, transport) = transport_over_with_committee(provider, committee);
+        let page = transport
+            .list_dynamic_fields(parent_id, None, None)
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty());
+    }
+
+    /// A page with no proven entries that left out one listed child.
+    fn page_leaving_out_a_child() -> VerifiedDynamicFieldsPageResponse {
+        VerifiedDynamicFieldsPageResponse {
+            summaries: BTreeMap::new(),
+            entries: Vec::new(),
+            next_page_token: None,
+            claimed_latest_checkpoint_seq: 100,
+            skipped_entry_ids: vec![ObjectID::from_single_byte(0x42)],
+        }
+    }
+
+    /// The gRPC backend a peer-only node runs, over this transport, with
+    /// `page_leaving_out_a_child` staged as the one dynamic-field page.
+    fn backend_over_a_page_leaving_out_a_child(
+        committee: SuiCommittee,
+    ) -> (tempfile::TempDir, GrpcSuiClient) {
+        let provider = Arc::new(MapProvider::new().with_bag(page_leaving_out_a_child()));
+        let (dir, transport) = transport_over_with_committee(provider, committee);
+        (dir, GrpcSuiClient::with_transport(Arc::new(transport)))
+    }
+
+    /// The gRPC backend reads a table stored in chunks whole, and walks the
+    /// key registry with skips allowed: over the same page that left out a
+    /// listed child, the chunked-table read fails and the registry walk
+    /// returns.
+    ///
+    /// Faults:
+    /// - make `read_table_vec_as_raw_bytes` pass
+    ///   `DynamicFieldsRead::SkipsAllowed`; the table read then fails in the
+    ///   join instead, and the first assertion fails with "the chunked-table
+    ///   read must refuse the page, got: transport: transport: table
+    ///   0x…41 of size 1 was not read whole: chunk 0 is missing, 0 of 1
+    ///   chunks were read".
+    /// - make the key-registry walk pass `DynamicFieldsRead::Whole`; its
+    ///   `unwrap` then panics with "called `Result::unwrap()` on an `Err`
+    ///   value" and a message containing "must be read whole".
+    #[tokio::test]
+    async fn the_backend_reads_a_chunked_table_whole_and_the_key_registry_with_skips() {
+        let (committee, _keys) = SuiCommittee::new_simple_test_committee();
+
+        let (_dir, backend) = backend_over_a_page_leaving_out_a_child(committee.clone());
+        let table = Table {
+            id: ObjectID::from_single_byte(0x41),
+            size: 1,
+        };
+        let message = backend
+            .read_table_vec_as_raw_bytes(&table)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("must be read whole"),
+            "the chunked-table read must refuse the page, got: {message}"
+        );
+
+        let (_dir, backend) = backend_over_a_page_leaving_out_a_child(committee);
+        // Every field of an all-zero encoding is a zero number, a zero id, an
+        // empty vector, `None` or `false`; 637 bytes is the length of that
+        // encoding. The walk reads only the registry table's id.
+        let coordinator: DWalletCoordinatorInnerV1 = bcs::from_bytes(&[0u8; 637]).unwrap();
+        let keys = backend
+            .get_network_encryption_keys(&coordinator)
+            .await
+            .unwrap();
+        assert!(keys.is_empty());
+    }
+
+    /// A key read with a local copy of its DKG output does not read the
+    /// chain's DKG table, so it succeeds when every relay leaves a DKG chunk
+    /// out, and returns the local copy. Without a local copy the same read
+    /// still requires the whole table and fails. (The key is read in its DKG
+    /// epoch, so no reconfiguration output is read.)
+    ///
+    /// Fault: in `GrpcSuiClient::get_network_encryption_key_with_local_dkg_output`,
+    /// read the chain's DKG table even when a local copy is given; the first
+    /// `unwrap` then panics with "called `Result::unwrap()` on an `Err`
+    /// value: Transport(Network(\"verified relay read failed:", and the
+    /// message goes on to say that the page of the DKG table (`0x…43`) left
+    /// out 1 listed child and the collection must be read whole.
+    #[tokio::test]
+    async fn a_key_read_with_a_local_dkg_copy_does_not_read_the_chain_dkg_table() {
+        let (committee, _keys) = SuiCommittee::new_simple_test_committee();
+        let key = DWalletNetworkEncryptionKey {
+            id: ObjectID::from_single_byte(0x44),
+            dkg_at_epoch: 5,
+            network_dkg_public_output: TableVec {
+                contents: Table {
+                    id: ObjectID::from_single_byte(0x43),
+                    size: 1,
+                },
+            },
+            reconfiguration_public_outputs: Table {
+                id: ObjectID::from_single_byte(0x45),
+                size: 0,
+            },
+            dkg_params_for_network: Vec::new(),
+            supported_curves: Vec::new(),
+            state: DWalletNetworkEncryptionKeyState::NetworkDKGCompleted,
+        };
+
+        let (_dir, backend) = backend_over_a_page_leaving_out_a_child(committee.clone());
+        let data = backend
+            .get_network_encryption_key_with_local_dkg_output(&key, 5, Some(vec![1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(data.network_dkg_public_output, vec![1, 2, 3]);
+
+        let (_dir, backend) = backend_over_a_page_leaving_out_a_child(committee);
+        let message = backend
+            .get_network_encryption_key_with_full_data_by_epoch(&key, 5)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("must be read whole"),
+            "without a local copy the DKG table must be read whole, got: {message}"
         );
     }
 }

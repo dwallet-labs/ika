@@ -676,14 +676,72 @@ dropping entries are layered:
   each through its trusted listing plus `verified_object` cache fallback.
   Being live-listed by its own Sui source proves the entry still exists, so
   resolution cannot resurrect a completed session's entry. On a mirrored node
-  a relay's remaining skipped ids carry no membership binding (no proof), so
-  they stay omitted and the count-based policing covers them. Residual: if the
+  a relay's remaining skipped ids carry no membership binding (no proof). In
+  the bag event pump's walk they stay omitted, and the count-based policing
+  covers them. A read of a table stored in chunks does not take such a page
+  at all (next item). Residual: if the
   direct cache lacks the current version (for example, the node was down when
   it was folded and the upstream pruned it), the entry remains unavailable
   until a source capable of proving that version is used. The checkpoint
   archive is such a source, but only for checkpoints the archive backfill
   covers: those the pusher recorded as lost, and the operator's list (see
   *Archive backfill* under the cache fast path).
+- **A table stored in chunks is read whole or not at all.** Three reads of
+  the gRPC backend join a `TableVec` of byte chunks into one value: a
+  validator's MPC data, a network key's DKG output, and a key's
+  reconfiguration output for the current epoch
+  (`read_table_vec_as_raw_bytes`). Joined around a missing chunk, the bytes
+  have a hole, and no later check is sure to catch it. Two rules keep a hole
+  out.
+
+  First, the walk of such a table asks for complete pages
+  (`list_dynamic_fields_whole` on the transport,
+  `verified_dynamic_fields_page_whole` on the reader and the proof
+  provider). Only a peer-only node behaves differently for it: its verified
+  transport is the only transport that overrides the plain listing, and a
+  fullnode's own listing leaves no child out. The relay protocol does not
+  change, because a relay already reports the children it listed but could
+  not prove. The mirror client treats a relayed page with any skipped id as
+  that relay's failure, not a success. The relay is demoted, and the next
+  relay is asked in the same pass. The failure is not `NotFound`, so a pass
+  in which every reached relay skips a child ends as a `Network` error, and
+  the caller retries. Every other walk keeps taking such pages. The bag
+  event pump walks the request lists, where one unprovable entry must not
+  hold back the others. The backend also walks the network-key registry, the
+  one child of an `ExtendedField` wrapper (the pending active set is read
+  this way), and a key's epoch table of reconfiguration outputs. In that
+  epoch table the children for past epochs were written long ago, so a
+  pruning relay skips them on every page. Refusing those pages would fail
+  the read of the current epoch's output, which the relay can prove.
+
+  Second, on every node, the join checks the chunks against the table's own
+  size. A `TableVec` of length `n` keeps its elements under the keys `0` to
+  `n - 1`, and `n` is the `size` of its `Table`. Each caller already holds
+  that `Table` in the parent it read: the validator object, the key object,
+  or the epoch table's child for the current epoch. The join requires
+  exactly one chunk for each key from `0` to `size - 1` and no other key.
+  Otherwise it fails with a `Network` error that names the table and the
+  problem, such as the first missing key, and the caller retries. An empty
+  table (size 0, no chunks) joins to empty bytes. A healthy table always
+  passes on a node with its own fullnode, since its listing names every
+  chunk. A table that changed between the read of its parent and the walk
+  fails once, and the retry reads the parent again.
+
+  Known limit: after a complete page, the listed chunks are fetched with a
+  batch read (`batch_verified_objects`), and a relay that cannot prove one
+  of them answers it successfully with an empty slot, so the reader fails
+  the read (`verified_objects`) and the mirror client does not pass that
+  relay over. With a configured peer list, where each call starts at the
+  next relay, the batch can go to such a relay after another relay served
+  the complete page, so a chunked-table read can still fail and be retried
+  while a relay that can prove every chunk exists.
+
+  On the flagged-key recovery read (a key the MPC manager flagged after a
+  restart), the syncer passes the node's local copy of the key's DKG
+  output when it holds one, and the chain's DKG table is then not read.
+  The adopted DKG output is the local copy either way, so a recovery that
+  needs only the reconfiguration output from chain does not depend on
+  relays still proving the old DKG chunks.
 - **Per-entry failure isolation**: the producer proves each listed child
   separately. `NotFound` skips that child (above), as does
   `BelowEarliestAvailable`, the gRPC client's mapping of Sui 1.85.1's
@@ -962,7 +1020,9 @@ entirely**, so a relay/peer transport doesn't even pretend to offer them:
 
 The client (`SuiMirrorPeers::try_peers`) is the failover engine: every
 pass visits all peers, returns the first success, and demotes failing
-peers to the back.
+peers to the back. For a read of a table stored in chunks, a dynamic-field
+page with skipped entries is not a success (see *Verified dynamic-field
+enumeration*).
 Crucially, each per-peer request carries a **30s timeout** — anemo sets
 no default outbound timeout and QUIC keep-alives keep an idle-but-hung
 peer "connected", so without it one peer that accepts the stream and

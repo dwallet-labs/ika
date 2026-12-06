@@ -54,6 +54,7 @@ use ika_sui_client::transport::{
 use crate::proof_provider::{
     BatchVerifiedObjectsResponse, ProofProvider, ProofProviderMetrics,
     VerifiedDynamicFieldsPageRequest, VerifiedDynamicFieldsPageResponse, VerifiedObjectResponse,
+    page_left_out_children,
 };
 
 use super::{
@@ -568,6 +569,35 @@ impl ProofProvider for SuiMirrorProofProvider {
         self.record_relay_latency("verified_dynamic_fields_page", started);
         result
     }
+
+    /// A relay's page that left out a child it listed is that relay's
+    /// failure here, not a success: the relay is demoted and the next relay
+    /// is asked in the same pass. The failure is not `NotFound`, so a pass in
+    /// which every reached relay leaves a child out ends as `Network`.
+    async fn verified_dynamic_fields_page_whole(
+        &self,
+        request: VerifiedDynamicFieldsPageRequest,
+    ) -> Result<VerifiedDynamicFieldsPageResponse, TransportError> {
+        let started = std::time::Instant::now();
+        self.record_relay_request("verified_dynamic_fields_page_whole");
+        let parent_id = request.parent_id;
+        let result = self
+            .peers
+            .try_peers("verified_dynamic_fields_page_whole", move |c| {
+                let req = Request::new(request.clone());
+                Box::pin(async move {
+                    let response = c.verified_dynamic_fields_page(req).await?;
+                    match page_left_out_children(parent_id, response.body()) {
+                        Some(message) => Err(Status::internal(message)),
+                        None => Ok(response),
+                    }
+                })
+            })
+            .await
+            .inspect_err(|e| self.record_relay_failure("verified_dynamic_fields_page_whole", e));
+        self.record_relay_latency("verified_dynamic_fields_page_whole", started);
+        result
+    }
 }
 
 // -- Ratchet-primitive surface (a small SuiTransport) -----------------------------------------
@@ -984,6 +1014,9 @@ mod tests {
         /// read, sent through the server's `map_err` as a serving relay
         /// sends it.
         full_checkpoint_error: Option<TransportError>,
+        /// Answer every dynamic-field page with no proven entries and these
+        /// ids as the children listed but not proven.
+        dynamic_fields_page_skips: Option<Vec<ObjectID>>,
     }
 
     #[anemo::async_trait]
@@ -1072,7 +1105,16 @@ mod tests {
             _: Request<VerifiedDynamicFieldsPageRequest>,
         ) -> Result<anemo::Response<VerifiedDynamicFieldsPageResponse>, anemo::rpc::Status>
         {
-            Err(anemo::rpc::Status::internal("unused"))
+            let Some(skipped_entry_ids) = self.dynamic_fields_page_skips.clone() else {
+                return Err(anemo::rpc::Status::internal("unused"));
+            };
+            Ok(anemo::Response::new(VerifiedDynamicFieldsPageResponse {
+                summaries: BTreeMap::new(),
+                entries: Vec::new(),
+                next_page_token: None,
+                claimed_latest_checkpoint_seq: 0,
+                skipped_entry_ids,
+            }))
         }
     }
 
@@ -1281,6 +1323,135 @@ mod tests {
                 .with_label_values(&["verified_object", "network"])
                 .get(),
             1
+        );
+    }
+
+    /// A relay serving `SuiStateMirror` whose every dynamic-field page leaves
+    /// out `skipped`, the children it listed but could not prove.
+    fn relay_leaving_out(skipped: Vec<ObjectID>) -> Network {
+        build_network(|router| {
+            router.add_rpc_service(SuiStateMirrorServer::new(StubMirror {
+                dynamic_fields_page_skips: Some(skipped),
+                ..Default::default()
+            }))
+        })
+    }
+
+    fn page_request() -> VerifiedDynamicFieldsPageRequest {
+        VerifiedDynamicFieldsPageRequest {
+            parent_id: ObjectID::from_single_byte(0x50),
+            page_size: None,
+            page_token: None,
+        }
+    }
+
+    /// Automatic mode, with the relay that leaves a child out at the front of
+    /// the preference order: a read of a collection that must be read whole
+    /// takes the page of the relay behind it, which left nothing out, and the
+    /// front relay is demoted, so the next pass starts at the other relay.
+    ///
+    /// Fault: in `SuiMirrorProofProvider::verified_dynamic_fields_page_whole`,
+    /// accept the page without the `page_left_out_children` check; the read
+    /// then returns the front relay's page and the assertion "the page comes
+    /// from the relay that left nothing out" fails.
+    #[tokio::test]
+    async fn a_whole_read_passes_over_a_relay_whose_page_left_a_child_out() {
+        let skipping = relay_leaving_out(vec![ObjectID::from_single_byte(0x51)]);
+        let complete = relay_leaving_out(Vec::new());
+        let consumer = build_network(|router| router);
+        let skipping_id = consumer.connect(skipping.local_addr()).await.unwrap();
+        let complete_id = consumer.connect(complete.local_addr()).await.unwrap();
+        let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
+        let peers = SuiMirrorPeers::new(consumer, vec![], metrics.clone());
+        peers.snapshot();
+        peers.demote(complete_id);
+        assert_eq!(peers.snapshot(), vec![skipping_id, complete_id]);
+        let provider = SuiMirrorProofProvider::new(peers.clone(), metrics);
+
+        let page = provider
+            .verified_dynamic_fields_page_whole(page_request())
+            .await
+            .unwrap();
+        assert!(
+            page.skipped_entry_ids.is_empty(),
+            "the page comes from the relay that left nothing out"
+        );
+        assert_eq!(
+            peers.snapshot(),
+            vec![complete_id, skipping_id],
+            "the relay that left a child out is demoted"
+        );
+    }
+
+    /// When every reached relay leaves a child out, a read of a collection
+    /// that must be read whole fails as `Network`, never `NotFound`: the
+    /// child exists (the relays listed it), so the caller must retry rather
+    /// than take it as absent.
+    ///
+    /// Fault: in `SuiMirrorProofProvider::verified_dynamic_fields_page_whole`,
+    /// replace `Err(Status::internal(message))` with
+    /// `Err(Status::new_with_message(StatusCode::NotFound, message.clone())
+    /// .with_header(STATUS_MESSAGE, message))`. Every relay then counts as
+    /// answering `NotFound`, the pass ends as `NotFound`, and the assertion
+    /// fails with "a pass in which every relay left a child out must be
+    /// Network, got NotFound(". The `with_header` is what makes the fault
+    /// count: a status built here without that header is taken as a relay
+    /// that does not serve the mirror, which is not counted as reached, so
+    /// the pass would still end as `Network` and the test would pass.
+    #[tokio::test]
+    async fn a_whole_read_fails_as_network_when_every_relay_left_a_child_out() {
+        let first = relay_leaving_out(vec![ObjectID::from_single_byte(0x51)]);
+        let second = relay_leaving_out(vec![ObjectID::from_single_byte(0x52)]);
+        let consumer = build_network(|router| router);
+        consumer.connect(first.local_addr()).await.unwrap();
+        consumer.connect(second.local_addr()).await.unwrap();
+        let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
+        let provider = SuiMirrorProofProvider::new(
+            SuiMirrorPeers::new(consumer, vec![], metrics.clone()),
+            metrics,
+        );
+
+        let error = provider
+            .verified_dynamic_fields_page_whole(page_request())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TransportError::Network(_)),
+            "a pass in which every relay left a child out must be Network, got {error:?}"
+        );
+    }
+
+    /// The request-list walk keeps taking a page that left a child out: the
+    /// plain page read returns the front relay's page with its skipped id,
+    /// and the front relay keeps its place.
+    ///
+    /// Fault: make `SuiMirrorProofProvider::verified_dynamic_fields_page`
+    /// refuse a page with skipped ids as the whole read does; the read then
+    /// returns the other relay's page, and the assertion on the skipped ids
+    /// fails with left `[]`.
+    #[tokio::test]
+    async fn the_request_list_walk_still_takes_a_page_that_left_a_child_out() {
+        let skipped_child = ObjectID::from_single_byte(0x51);
+        let skipping = relay_leaving_out(vec![skipped_child]);
+        let complete = relay_leaving_out(Vec::new());
+        let consumer = build_network(|router| router);
+        let skipping_id = consumer.connect(skipping.local_addr()).await.unwrap();
+        let complete_id = consumer.connect(complete.local_addr()).await.unwrap();
+        let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
+        let peers = SuiMirrorPeers::new(consumer, vec![], metrics.clone());
+        peers.snapshot();
+        peers.demote(complete_id);
+        let provider = SuiMirrorProofProvider::new(peers.clone(), metrics);
+
+        let page = provider
+            .verified_dynamic_fields_page(page_request())
+            .await
+            .unwrap();
+        assert_eq!(page.skipped_entry_ids, vec![skipped_child]);
+        assert_eq!(
+            peers.snapshot(),
+            vec![skipping_id, complete_id],
+            "the front relay keeps its place"
         );
     }
 

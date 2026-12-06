@@ -113,6 +113,18 @@ impl SuiTransport for FallbackTransport {
             .list_dynamic_fields(parent, page_size, page_token)
             .await
     }
+    async fn list_dynamic_fields_whole(
+        &self,
+        parent: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+    ) -> Result<DynamicFieldPage, TransportError> {
+        // To the primary, as the plain listing goes, so a primary that refuses
+        // incomplete pages keeps doing so through this wrapper.
+        self.primary
+            .list_dynamic_fields_whole(parent, page_size, page_token)
+            .await
+    }
 
     // -- direct-gRPC fallback (routed directly, not over the relay) -----------------------
     async fn get_committee(
@@ -230,6 +242,14 @@ mod tests {
         ) -> Result<DynamicFieldPage, TransportError> {
             self.record("list_dynamic_fields")
         }
+        async fn list_dynamic_fields_whole(
+            &self,
+            _parent: ObjectID,
+            _page_size: Option<u32>,
+            _page_token: Option<Vec<u8>>,
+        ) -> Result<DynamicFieldPage, TransportError> {
+            self.record("list_dynamic_fields_whole")
+        }
         async fn get_transaction(
             &self,
             _tx: TransactionDigest,
@@ -269,6 +289,11 @@ mod tests {
         let _ = transport
             .list_dynamic_fields(ObjectID::random(), None, None)
             .await;
+        // Explicitly forwarded too: a dropped forward would record
+        // `list_dynamic_fields` here instead.
+        let _ = transport
+            .list_dynamic_fields_whole(ObjectID::random(), None, None)
+            .await;
 
         let relayed: Vec<&str> = vec![
             "get_chain_identifier",
@@ -282,6 +307,7 @@ mod tests {
             "get_object_with_version",
             "batch_get_objects",
             "list_dynamic_fields",
+            "list_dynamic_fields_whole",
         ];
         assert_eq!(*primary_log.lock().unwrap(), relayed);
         assert!(

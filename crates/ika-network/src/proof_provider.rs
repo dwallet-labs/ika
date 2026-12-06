@@ -414,6 +414,24 @@ pub trait ProofProvider: Send + Sync {
         request: VerifiedDynamicFieldsPageRequest,
     ) -> Result<VerifiedDynamicFieldsPageResponse, TransportError>;
 
+    /// [`Self::verified_dynamic_fields_page`] for a collection that must be
+    /// read whole, such as a table stored in chunks: a page that leaves out a
+    /// child it listed (a non-empty `skipped_entry_ids`) is a failed answer.
+    /// The error is `Network`, never `NotFound`, so the caller retries and
+    /// never takes it for absent data. A provider that asks several relays
+    /// overrides this to ask the next relay in the same pass.
+    async fn verified_dynamic_fields_page_whole(
+        &self,
+        request: VerifiedDynamicFieldsPageRequest,
+    ) -> Result<VerifiedDynamicFieldsPageResponse, TransportError> {
+        let parent_id = request.parent_id;
+        let page = self.verified_dynamic_fields_page(request).await?;
+        match page_left_out_children(parent_id, &page) {
+            Some(message) => Err(TransportError::Network(message)),
+            None => Ok(page),
+        }
+    }
+
     /// Checkpoint `seq`'s changeset read in parts, to serve mirrored nodes a
     /// checkpoint whose whole read is over the decode limit. Nothing read here
     /// is trusted: the receiver binds the object states to the summary's
@@ -433,6 +451,21 @@ pub trait ProofProvider: Send + Sync {
     fn known_too_large(&self, _seq: CheckpointSequenceNumber) -> bool {
         false
     }
+}
+
+/// Why `page` of `parent_id`'s children cannot serve a read of the whole
+/// collection, or `None` when it left out no child it listed.
+pub(crate) fn page_left_out_children(
+    parent_id: ObjectID,
+    page: &VerifiedDynamicFieldsPageResponse,
+) -> Option<String> {
+    (!page.skipped_entry_ids.is_empty()).then(|| {
+        format!(
+            "the page of {parent_id}'s dynamic fields left out {} listed children it could not \
+             prove, and the collection must be read whole",
+            page.skipped_entry_ids.len()
+        )
+    })
 }
 
 /// Read-only bridge to the durable, already-verified object snapshots owned by

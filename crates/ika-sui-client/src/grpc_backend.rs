@@ -11,7 +11,7 @@
 //! (same `derive_dynamic_field_id(parent, U64, version)` scheme the OCS
 //! verified reader uses) rather than trusting a server-side field listing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use dwallet_mpc_types::dwallet_mpc::VersionedMPCData;
@@ -25,7 +25,6 @@ use ika_types::messages_dwallet_mpc::{
 use ika_types::sui::Validator;
 use ika_types::sui::staking::StakingPool;
 use ika_types::sui::system_inner_v1::DWalletCoordinatorInnerV1;
-use itertools::Itertools;
 use sui_types::base_types::{EpochId, ObjectID, ObjectRef, SuiAddress};
 use sui_types::collection_types::Table;
 use sui_types::dynamic_field::Field;
@@ -35,8 +34,8 @@ use sui_types::transaction::{ObjectArg, SharedObjectMutability, Transaction};
 use crate::SuiClientInner;
 use crate::grpc::SuiGrpcClient;
 use crate::transport::{
-    SubmittedTransaction, SuiFundsBreakdown, SuiTransport, SuiWriter, TransportError,
-    dynamic_field_child_owned_by,
+    DynamicFieldsRead, SubmittedTransaction, SuiFundsBreakdown, SuiTransport, SuiWriter,
+    TransportError, dynamic_field_child_owned_by,
 };
 use sui_types::digests::ChainIdentifier as SuiNetworkChainIdentifier;
 
@@ -155,9 +154,11 @@ impl GrpcSuiClient {
     /// paginated table walk. Children are
     /// fetched one batch round-trip per page rather than one per entry —
     /// on the relay transport a page is one RPC instead of `page.len()`.
+    /// `read` says whether a page may leave out a child the source listed.
     async fn for_each_dynamic_child<F>(
         &self,
         parent: ObjectID,
+        read: DynamicFieldsRead,
         mut handle: F,
     ) -> Result<(), GrpcSuiClientError>
     where
@@ -165,10 +166,18 @@ impl GrpcSuiClient {
     {
         let mut page_token = None;
         loop {
-            let page = self
-                .transport
-                .list_dynamic_fields(parent, None, page_token)
-                .await?;
+            let page = match read {
+                DynamicFieldsRead::SkipsAllowed => {
+                    self.transport
+                        .list_dynamic_fields(parent, None, page_token)
+                        .await?
+                }
+                DynamicFieldsRead::Whole => {
+                    self.transport
+                        .list_dynamic_fields_whole(parent, None, page_token)
+                        .await?
+                }
+            };
             let ids: Vec<ObjectID> = page.entries.iter().map(|entry| entry.object_id).collect();
             if !ids.is_empty() {
                 let objects = self.transport.batch_get_objects(&ids).await?;
@@ -212,6 +221,46 @@ fn move_object_contents(object: &Object, id: ObjectID) -> Result<Vec<u8>, GrpcSu
     crate::transport::move_object_contents(object)
         .map(|contents| contents.to_vec())
         .ok_or_else(|| GrpcSuiClientError::Decode(format!("object {id:?} is not a MoveObject")))
+}
+
+/// Join the chunks of a `TableVec` into its bytes. `table` is the vector's
+/// table as its parent object holds it. A `TableVec` of length `n` keeps its
+/// elements under the keys `0` to `n - 1`, and `n` is the `size` of its table,
+/// so a complete read holds exactly one chunk for each key below `table.size`.
+/// Any other set is refused, so bytes with a hole are never returned: a chunk
+/// is missing, a key was read twice, or a key is at or past the size (the
+/// table changed after its parent was read). The error is a `Network` error,
+/// and the caller reads the table again. An empty table joins to empty bytes.
+fn join_table_vec_chunks(
+    table: &Table,
+    chunks: Vec<(u64, Vec<u8>)>,
+) -> Result<Vec<u8>, GrpcSuiClientError> {
+    let incomplete = |problem: String| {
+        GrpcSuiClientError::Transport(TransportError::Network(format!(
+            "table {} of size {} was not read whole: {problem}",
+            table.id, table.size
+        )))
+    };
+    let by_index =
+        chunks
+            .into_iter()
+            .try_fold(BTreeMap::new(), |mut by_index, (index, chunk)| {
+                if index >= table.size {
+                    return Err(incomplete(format!("chunk {index} is past the size")));
+                }
+                if by_index.insert(index, chunk).is_some() {
+                    return Err(incomplete(format!("chunk {index} was read twice")));
+                }
+                Ok(by_index)
+            })?;
+    if let Some(missing) = (0..table.size).find(|index| !by_index.contains_key(index)) {
+        return Err(incomplete(format!(
+            "chunk {missing} is missing, {} of {} chunks were read",
+            by_index.len(),
+            table.size
+        )));
+    }
+    Ok(by_index.into_values().flatten().collect())
 }
 
 #[async_trait]
@@ -332,7 +381,7 @@ impl SuiClientInner for GrpcSuiClient {
             // placeholder for validators registered after #2119; MPC-data
             // rotation is off chain (new root seed -> restart -> re-announce).
             let mpc_data_bytes = self
-                .read_table_vec_as_raw_bytes(info.mpc_data_bytes.contents.id)
+                .read_table_vec_as_raw_bytes(&info.mpc_data_bytes.contents)
                 .await?;
 
             match bcs::from_bytes::<VersionedMPCData>(&mpc_data_bytes) {
@@ -359,6 +408,7 @@ impl SuiClientInner for GrpcSuiClient {
         let mut network_encryption_keys = HashMap::new();
         self.for_each_dynamic_child(
             dwallet_coordinator_inner.dwallet_network_encryption_keys.id,
+            DynamicFieldsRead::SkipsAllowed,
             |object_id, contents| {
                 let value: DWalletNetworkEncryptionKey =
                     decode_chain_mirror(&contents, DWALLET_NETWORK_ENCRYPTION_KEY)
@@ -371,14 +421,19 @@ impl SuiClientInner for GrpcSuiClient {
         Ok(network_encryption_keys)
     }
 
-    async fn get_network_encryption_key_with_full_data_by_epoch(
+    async fn get_network_encryption_key_with_local_dkg_output(
         &self,
         key: &DWalletNetworkEncryptionKey,
         epoch: EpochId,
+        local_network_dkg_public_output: Option<Vec<u8>>,
     ) -> Result<DWalletNetworkEncryptionKeyData, Self::Error> {
-        let network_dkg_public_output = self
-            .read_table_vec_as_raw_bytes(key.network_dkg_public_output.contents.id)
-            .await?;
+        let network_dkg_public_output = match local_network_dkg_public_output {
+            Some(local_network_dkg_public_output) => local_network_dkg_public_output,
+            None => {
+                self.read_table_vec_as_raw_bytes(&key.network_dkg_public_output.contents)
+                    .await?
+            }
+        };
 
         let mut current_reconfiguration_public_output = vec![];
 
@@ -392,14 +447,14 @@ impl SuiClientInner for GrpcSuiClient {
                 "Network encryption key created at current epoch, getting key data from DKG output",
             );
         } else {
-            let current_reconfiguration_public_output_id = self
+            let current_reconfiguration_public_output_table = self
                 .get_current_reconfiguration_public_output(
                     epoch,
                     key.reconfiguration_public_outputs.id,
                 )
                 .await?;
             current_reconfiguration_public_output = self
-                .read_table_vec_as_raw_bytes(current_reconfiguration_public_output_id)
+                .read_table_vec_as_raw_bytes(&current_reconfiguration_public_output_table)
                 .await?;
         };
 
@@ -417,19 +472,27 @@ impl SuiClientInner for GrpcSuiClient {
         &self,
         epoch_id: EpochId,
         table_id: ObjectID,
-    ) -> Result<ObjectID, Self::Error> {
+    ) -> Result<Table, Self::Error> {
         let mut found = None;
-        self.for_each_dynamic_child(table_id, |_object_id, contents| {
-            if found.is_some() {
-                return Ok(());
-            }
-            let reconfig_public_output = bcs::from_bytes::<Field<u64, Table>>(&contents)
-                .map_err(GrpcSuiClientError::decode)?;
-            if reconfig_public_output.name == epoch_id {
-                found = Some(reconfig_public_output.value.id);
-            }
-            Ok(())
-        })
+        // Skips allowed: the children for past epochs were written long ago,
+        // and a relay whose fullnode has pruned their history leaves them out
+        // of every page. Only this epoch's child is needed, and a missing one
+        // fails below.
+        self.for_each_dynamic_child(
+            table_id,
+            DynamicFieldsRead::SkipsAllowed,
+            |_object_id, contents| {
+                if found.is_some() {
+                    return Ok(());
+                }
+                let reconfig_public_output = bcs::from_bytes::<Field<u64, Table>>(&contents)
+                    .map_err(GrpcSuiClientError::decode)?;
+                if reconfig_public_output.name == epoch_id {
+                    found = Some(reconfig_public_output.value);
+                }
+                Ok(())
+            },
+        )
         .await?;
         found.ok_or_else(|| {
             GrpcSuiClientError::Other(format!(
@@ -438,26 +501,20 @@ impl SuiClientInner for GrpcSuiClient {
         })
     }
 
-    async fn read_table_vec_as_raw_bytes(
-        &self,
-        table_id: ObjectID,
-    ) -> Result<Vec<u8>, Self::Error> {
-        let mut full_output: HashMap<usize, Vec<u8>> = HashMap::new();
-        self.for_each_dynamic_child(table_id, |_object_id, contents| {
-            let bytes_chunk = bcs::from_bytes::<Field<u64, Vec<u8>>>(&contents)
-                .map_err(GrpcSuiClientError::decode)?;
-            full_output.insert(bytes_chunk.name as usize, bytes_chunk.value);
-            Ok(())
-        })
+    async fn read_table_vec_as_raw_bytes(&self, table: &Table) -> Result<Vec<u8>, Self::Error> {
+        let mut chunks = Vec::new();
+        self.for_each_dynamic_child(
+            table.id,
+            DynamicFieldsRead::Whole,
+            |_object_id, contents| {
+                let bytes_chunk = bcs::from_bytes::<Field<u64, Vec<u8>>>(&contents)
+                    .map_err(GrpcSuiClientError::decode)?;
+                chunks.push((bytes_chunk.name, bytes_chunk.value));
+                Ok(())
+            },
+        )
         .await?;
-
-        Ok(full_output
-            .into_iter()
-            .sorted()
-            .fold(Vec::new(), |mut acc, (_, mut v)| {
-                acc.append(&mut v);
-                acc
-            }))
+        join_table_vec_chunks(table, chunks)
     }
 
     async fn get_system_inner(
@@ -564,5 +621,108 @@ impl SuiClientInner for GrpcSuiClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_of_size(size: u64) -> Table {
+        Table {
+            id: ObjectID::from_single_byte(0x7a),
+            size,
+        }
+    }
+
+    fn network_message(error: GrpcSuiClientError) -> String {
+        match error {
+            GrpcSuiClientError::Transport(TransportError::Network(message)) => message,
+            other => panic!("expected a Network error, got {other:?}"),
+        }
+    }
+
+    /// A complete set of chunks joins in key order, whatever order the walk
+    /// read them in, and an empty table joins to empty bytes.
+    ///
+    /// Faults:
+    /// - join the chunks in the order they were read instead of by key; the
+    ///   first assertion fails with left `[5, 6, 1, 2, 3, 4]`.
+    /// - refuse a table with no chunks; the empty-table `unwrap` panics with
+    ///   "called `Result::unwrap()` on an `Err` value".
+    #[test]
+    fn a_complete_chunk_set_joins_in_key_order() {
+        let joined = join_table_vec_chunks(
+            &table_of_size(3),
+            vec![(2, vec![5, 6]), (0, vec![1, 2]), (1, vec![3, 4])],
+        )
+        .unwrap();
+        assert_eq!(joined, vec![1, 2, 3, 4, 5, 6]);
+
+        let empty = join_table_vec_chunks(&table_of_size(0), Vec::new()).unwrap();
+        assert!(empty.is_empty(), "an empty table joins to empty bytes");
+    }
+
+    /// A chunk set with a gap is refused with a `Network` error that names
+    /// the table and the missing chunk, never joined around the hole.
+    ///
+    /// Fault: drop the missing-chunk check in `join_table_vec_chunks`; the
+    /// `unwrap_err` panics with "called `Result::unwrap_err()` on an `Ok`
+    /// value: [1, 3]".
+    #[test]
+    fn a_chunk_set_with_a_gap_is_refused() {
+        let error =
+            join_table_vec_chunks(&table_of_size(3), vec![(0, vec![1]), (2, vec![3])]).unwrap_err();
+        let message = network_message(error);
+        assert!(
+            message.contains("chunk 1 is missing"),
+            "the error names the missing chunk, got: {message}"
+        );
+        assert!(
+            message.contains(&ObjectID::from_single_byte(0x7a).to_string()),
+            "the error names the table, got: {message}"
+        );
+    }
+
+    /// A chunk set with no gap among the chunks read, but fewer chunks than
+    /// the table's size, is refused: the last chunk is missing.
+    ///
+    /// Fault: check only for gaps below the highest key read, instead of
+    /// against `table.size`; the `unwrap_err` panics with "called
+    /// `Result::unwrap_err()` on an `Ok` value: [1, 2]".
+    #[test]
+    fn a_chunk_set_shorter_than_the_table_size_is_refused() {
+        let error =
+            join_table_vec_chunks(&table_of_size(3), vec![(0, vec![1]), (1, vec![2])]).unwrap_err();
+        let message = network_message(error);
+        assert!(
+            message.contains("chunk 2 is missing, 2 of 3 chunks were read"),
+            "the error names the missing last chunk, got: {message}"
+        );
+    }
+
+    /// A key read twice, or a key at or past the table's size, is refused
+    /// rather than joined.
+    ///
+    /// Faults:
+    /// - let a repeated key replace the earlier chunk; the first
+    ///   `unwrap_err` panics on an `Ok` value.
+    /// - drop the size bound on keys; the second `unwrap_err` panics on an
+    ///   `Ok` value.
+    #[test]
+    fn a_repeated_chunk_or_a_chunk_past_the_size_is_refused() {
+        let repeated = join_table_vec_chunks(
+            &table_of_size(2),
+            vec![(0, vec![1]), (1, vec![2]), (1, vec![2])],
+        )
+        .unwrap_err();
+        assert!(network_message(repeated).contains("chunk 1 was read twice"));
+
+        let past_the_size = join_table_vec_chunks(
+            &table_of_size(2),
+            vec![(0, vec![1]), (1, vec![2]), (2, vec![3])],
+        )
+        .unwrap_err();
+        assert!(network_message(past_the_size).contains("chunk 2 is past the size"));
     }
 }
