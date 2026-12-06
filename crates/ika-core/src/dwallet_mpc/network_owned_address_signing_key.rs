@@ -188,6 +188,12 @@ mod tests {
     use ika_types::handoff::HandoffAttestation;
     use ika_types::messages_dwallet_mpc::DWalletNetworkEncryptionKeyState;
     use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    /// Both preparation tests derive the one `NetworkKeyId` the DKG fixture
+    /// holds, each under its own random `ObjectID`, in the process-global
+    /// mapping. Run at the same time, one would read the other's `ObjectID`.
+    static FIXTURE_KEY_MAPPING: Mutex<()> = Mutex::const_new(());
 
     /// A key whose `NetworkKeyId` is its `ObjectID`'s bytes — so ordering the
     /// object ids orders the network key ids identically — registered in the
@@ -406,6 +412,7 @@ mod tests {
     }
 
     async fn assert_preparation_derives_mapping(with_reconfiguration: bool) {
+        let _fixture_key_mapping = FIXTURE_KEY_MAPPING.lock().await;
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         let object_id = ObjectID::random();
         let network_dkg_public_output = bcs::to_bytes(&VersionedNetworkDkgOutput::V4(
