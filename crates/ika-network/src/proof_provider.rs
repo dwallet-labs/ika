@@ -485,7 +485,7 @@ fn record_proof_build_failure(metrics: &ProofProviderMetrics, kind: &str, err: &
     let reason = match err {
         TransportError::NotFound(_) => "not_found",
         TransportError::Encoding(_) => "encoding",
-        TransportError::Network(_) => "network",
+        TransportError::Network(_) | TransportError::BelowEarliestAvailable(_) => "network",
         TransportError::TooLarge(_) => "too_large",
     };
     metrics
@@ -1766,6 +1766,29 @@ mod tests {
         );
         assert!(!cache_hit);
         assert!(matches!(rejected, Err(TransportError::NotFound(_))));
+    }
+
+    /// A proof build that fails with `BelowEarliestAvailable` is counted
+    /// under the failure reason "network", as a `Network` failure is, so the
+    /// failure metric keeps its labels.
+    ///
+    /// Fault: give `BelowEarliestAvailable` its own label, or any label other
+    /// than "network", in `record_proof_build_failure`; this test then fails.
+    #[test]
+    fn a_below_earliest_available_build_failure_is_counted_as_network() {
+        let metrics = ProofProviderMetrics::new_for_testing();
+        record_proof_build_failure(
+            &metrics,
+            "object",
+            &TransportError::BelowEarliestAvailable("pruned".into()),
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["object", "network"])
+                .get(),
+            1
+        );
     }
 
     fn listed(byte: u8) -> DynamicFieldEntry {

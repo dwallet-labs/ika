@@ -499,7 +499,7 @@ impl SuiMirrorProofProvider {
         let reason = match err {
             TransportError::NotFound(_) => "not_found",
             TransportError::Encoding(_) => "encoding",
-            TransportError::Network(_) => "network",
+            TransportError::Network(_) | TransportError::BelowEarliestAvailable(_) => "network",
             TransportError::TooLarge(_) => "too_large",
         };
         self.metrics
@@ -977,6 +977,10 @@ mod tests {
         unservable: Option<u64>,
         /// Fail every changeset page.
         fails: bool,
+        /// The error this relay's own transport gives for a full checkpoint
+        /// read, sent through the server's `map_err` as a serving relay
+        /// sends it.
+        full_checkpoint_error: Option<TransportError>,
     }
 
     #[anemo::async_trait]
@@ -1009,7 +1013,11 @@ mod tests {
             &self,
             _: Request<GetFullCheckpointRequest>,
         ) -> Result<anemo::Response<CheckpointData>, anemo::rpc::Status> {
-            Err(anemo::rpc::Status::internal("unused"))
+            Err(self
+                .full_checkpoint_error
+                .clone()
+                .map(crate::sui_state_mirror::map_err)
+                .unwrap_or_else(|| anemo::rpc::Status::internal("unused")))
         }
         async fn changeset_page(
             &self,
@@ -1172,6 +1180,75 @@ mod tests {
                 .get(),
             0,
             "a route miss on a scoped peer is not a misconfigured pin"
+        );
+    }
+
+    /// A relay whose own Sui read answered `BelowEarliestAvailable` sends it
+    /// as an internal error, and the mirrored node receives `Network`, never
+    /// `NotFound` or `BelowEarliestAvailable`. So a peer cannot make a
+    /// mirrored node take a pruned-data fallback; across the relay only an
+    /// all-peers `NotFound` means the data is absent.
+    ///
+    /// Fault: map `BelowEarliestAvailable` to a `NotFound` status in the
+    /// server's `map_err`; the mirrored node then receives `NotFound` and
+    /// this test fails.
+    #[tokio::test]
+    async fn a_relayed_below_earliest_available_answer_reaches_a_mirrored_node_as_network() {
+        let relayed = crate::sui_state_mirror::map_err(TransportError::BelowEarliestAvailable(
+            "requested data below earliest available; lowest available checkpoint is 9".into(),
+        ));
+        assert_ne!(relayed.status(), StatusCode::NotFound);
+
+        let serving = build_network(|router| {
+            router.add_rpc_service(SuiStateMirrorServer::new(StubMirror {
+                full_checkpoint_error: Some(TransportError::BelowEarliestAvailable(
+                    "requested data below earliest available; lowest available checkpoint is 9"
+                        .into(),
+                )),
+                ..Default::default()
+            }))
+        });
+        let consumer = build_network(|router| router);
+        let serving_id = consumer.connect(serving.local_addr()).await.unwrap();
+        let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
+        let transport = SuiMirrorTransport::new(SuiMirrorPeers::scoped(
+            consumer.clone(),
+            vec![serving_id],
+            metrics,
+        ));
+
+        let error = transport.get_full_checkpoint(5).await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::Network(_)),
+            "a relayed pruned-data answer must reach a mirrored node as Network, got {error:?}"
+        );
+        assert!(!error.is_not_found_or_below_earliest_available());
+    }
+
+    /// A relay failure of `BelowEarliestAvailable` is counted under the
+    /// reason "network", as a `Network` failure is, so the relay failure
+    /// metric keeps its labels.
+    ///
+    /// Fault: give `BelowEarliestAvailable` its own label, or any label other
+    /// than "network", in `record_relay_failure`; this test then fails.
+    #[tokio::test]
+    async fn a_below_earliest_available_relay_failure_is_counted_as_network() {
+        let consumer = build_network(|router| router);
+        let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
+        let provider = SuiMirrorProofProvider::new(
+            SuiMirrorPeers::new(consumer, vec![], metrics.clone()),
+            metrics.clone(),
+        );
+        provider.record_relay_failure(
+            "verified_object",
+            &TransportError::BelowEarliestAvailable("pruned".into()),
+        );
+        assert_eq!(
+            metrics
+                .relay_failures_total
+                .with_label_values(&["verified_object", "network"])
+                .get(),
+            1
         );
     }
 

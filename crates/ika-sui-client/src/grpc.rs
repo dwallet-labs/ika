@@ -23,9 +23,11 @@ use futures::StreamExt;
 use futures::stream;
 use ika_config::node::{SuiGrpcHeaderValue, SuiGrpcHeaders};
 use move_core_types::language_storage::StructTag;
+use prost::Message as _;
 use prost_types::value::Kind as ProtoValueKind;
 use sui_rpc::Client as SuiRpcClient;
 use sui_rpc::client::{ExecuteAndWaitError, HeadersInterceptor};
+use sui_rpc::proto::google::rpc::{ErrorInfo, Status as RpcStatusDetails};
 use sui_rpc::proto::proto_to_timestamp_ms;
 use sui_rpc::proto::sui::rpc::v2 as proto;
 use sui_sdk_types::{
@@ -156,8 +158,9 @@ pub const PART_READ_MAX_DURATION: Duration = Duration::from_millis(
 );
 
 /// Run one part read, and run it again, up to [`PART_READ_ATTEMPTS`] times
-/// in all, while it fails as `Network`, waiting `first_delay` and then twice
-/// as long before each retry. A try that takes longer than `deadline` fails
+/// in all, while it fails as `Network` or `BelowEarliestAvailable` (which is
+/// treated as `Network` here), waiting `first_delay` and then twice as long
+/// before each retry. A try that takes longer than `deadline` fails
 /// as `Network`. Any other outcome is returned at once.
 async fn retry_part_read<T, F, Fut>(
     first_delay: Duration,
@@ -171,7 +174,9 @@ where
     let mut delay = first_delay;
     for _ in 1..PART_READ_ATTEMPTS {
         match read_within(deadline, read()).await {
-            Err(TransportError::Network(reason)) => {
+            Err(
+                TransportError::Network(reason) | TransportError::BelowEarliestAvailable(reason),
+            ) => {
                 tracing::debug!(reason, ?delay, "part read failed; retrying it");
                 sleep(delay).await;
                 delay *= 2;
@@ -932,14 +937,43 @@ impl SuiGrpcClient {
     /// generic transport errors. Used for the read methods that have
     /// "object/transaction/checkpoint not found" as a meaningful — and
     /// frequently transient — outcome.
+    ///
+    /// Sui 1.85.1 and later answer a read of pruned data with `OutOfRange`
+    /// and a `BELOW_EARLIEST_AVAILABLE` reason in the status details. That
+    /// answer maps to `BelowEarliestAvailable`. tonic's own decode-limit
+    /// refusal is also `OutOfRange`, but carries no such details, so it is
+    /// checked first and stays `TooLarge`.
     fn rpc_status_err(status: tonic::Status) -> TransportError {
         if status.code() == tonic::Code::NotFound {
             TransportError::NotFound(status.message().to_string())
         } else if Self::is_over_decode_limit(&status) {
             TransportError::TooLarge(status.message().to_string())
+        } else if Self::is_below_earliest_available(&status) {
+            TransportError::BelowEarliestAvailable(status.message().to_string())
         } else {
             TransportError::Network(status.to_string())
         }
+    }
+
+    /// Whether `status` is Sui's answer for a read below the lowest
+    /// checkpoint the fullnode still serves: the code is `OutOfRange`, the
+    /// status details decode as a `google.rpc.Status`, and one of its details
+    /// is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`. Any
+    /// detail that fails to decode counts as absent.
+    fn is_below_earliest_available(status: &tonic::Status) -> bool {
+        if status.code() != tonic::Code::OutOfRange {
+            return false;
+        }
+        let Ok(details) = RpcStatusDetails::decode(status.details()) else {
+            return false;
+        };
+        details
+            .details
+            .iter()
+            .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
+            .any(|error_info| {
+                error_info.reason == proto::ErrorReason::BelowEarliestAvailable.as_str_name()
+            })
     }
 
     /// Whether `status` is tonic's own refusal of a response larger than the
@@ -1971,6 +2005,157 @@ mod tests {
         }
     }
 
+    /// The message Sui 1.85.2 writes for a read below the lowest checkpoint
+    /// it serves, here with lowest checkpoint 9.
+    const BELOW_EARLIEST_AVAILABLE_MESSAGE: &str =
+        "requested data below earliest available; lowest available checkpoint is 9";
+
+    /// A status built the way Sui 1.85.2 builds its answer for a read below
+    /// the lowest checkpoint it serves (`below_serving_floor` and the
+    /// `RpcError` to `tonic::Status` conversion in sui-rpc-api): the code,
+    /// the message, and as details a prost-encoded `google.rpc.Status`
+    /// holding one `ErrorInfo` in the `sui.io` domain with the given reason.
+    fn sui_status_with_error_info(code: tonic::Code, reason: &str) -> tonic::Status {
+        let error_info = ErrorInfo {
+            reason: reason.to_owned(),
+            domain: proto::ErrorReason::DOMAIN.to_owned(),
+            metadata: BTreeMap::from([("lowestAvailableCheckpoint".to_owned(), "9".to_owned())]),
+        };
+        let details = RpcStatusDetails {
+            code: code.into(),
+            message: BELOW_EARLIEST_AVAILABLE_MESSAGE.to_owned(),
+            details: vec![
+                prost_types::Any::from_msg(&error_info).expect("an ErrorInfo always encodes"),
+            ],
+        };
+        tonic::Status::with_details(
+            code,
+            BELOW_EARLIEST_AVAILABLE_MESSAGE,
+            details.encode_to_vec().into(),
+        )
+    }
+
+    /// Sui's answer for pruned data, `OutOfRange` with a
+    /// `BELOW_EARLIEST_AVAILABLE` `ErrorInfo` in its details, maps to
+    /// `BelowEarliestAvailable` carrying Sui's message.
+    ///
+    /// Fault: drop the `is_below_earliest_available` branch from
+    /// `rpc_status_err`, or decode the details wrongly; the answer then maps
+    /// to `Network` and this test fails.
+    #[test]
+    fn sui_below_earliest_available_answer_maps_to_its_own_variant() {
+        let status = sui_status_with_error_info(
+            tonic::Code::OutOfRange,
+            proto::ErrorReason::BelowEarliestAvailable.as_str_name(),
+        );
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::BelowEarliestAvailable(message) => {
+                assert_eq!(message, BELOW_EARLIEST_AVAILABLE_MESSAGE)
+            }
+            other => {
+                panic!("Sui's pruned-data answer must be BelowEarliestAvailable, got {other:?}")
+            }
+        }
+    }
+
+    /// An `OutOfRange` with Sui's message but no details is not Sui's
+    /// pruned-data answer: the mapping reads the details, not the text.
+    ///
+    /// Fault: decide on the code or the message alone; this status then maps
+    /// to `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn out_of_range_without_details_stays_network() {
+        let status = tonic::Status::out_of_range(BELOW_EARLIEST_AVAILABLE_MESSAGE);
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::Network(_) => {}
+            other => panic!("OutOfRange with no details must stay Network, got {other:?}"),
+        }
+    }
+
+    /// An `OutOfRange` whose `ErrorInfo` names another reason, here Sui's
+    /// `ABOVE_LATEST_AVAILABLE`, is not a pruned-data answer.
+    ///
+    /// Fault: accept any `ErrorInfo` under `OutOfRange`; this status then
+    /// maps to `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn out_of_range_with_another_reason_stays_network() {
+        let status = sui_status_with_error_info(
+            tonic::Code::OutOfRange,
+            proto::ErrorReason::AboveLatestAvailable.as_str_name(),
+        );
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::Network(_) => {}
+            other => panic!("another ErrorInfo reason must stay Network, got {other:?}"),
+        }
+    }
+
+    /// The `BELOW_EARLIEST_AVAILABLE` `ErrorInfo` under another code is not
+    /// the pruned-data answer: under `Internal` it stays `Network`, and under
+    /// `NotFound` it stays `NotFound`.
+    ///
+    /// Fault: drop the `OutOfRange` code check from
+    /// `is_below_earliest_available`, or check the details before
+    /// `NotFound`; one of these statuses then maps to
+    /// `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn below_earliest_available_reason_under_another_code_keeps_that_codes_mapping() {
+        let reason = proto::ErrorReason::BelowEarliestAvailable.as_str_name();
+        match SuiGrpcClient::rpc_status_err(sui_status_with_error_info(
+            tonic::Code::Internal,
+            reason,
+        )) {
+            TransportError::Network(_) => {}
+            other => panic!("Internal must stay Network, got {other:?}"),
+        }
+        match SuiGrpcClient::rpc_status_err(sui_status_with_error_info(
+            tonic::Code::NotFound,
+            reason,
+        )) {
+            TransportError::NotFound(_) => {}
+            other => panic!("NotFound must stay NotFound, got {other:?}"),
+        }
+    }
+
+    /// tonic's decode-limit refusal, also `OutOfRange`, stays `TooLarge`,
+    /// and the pruned-data check does not accept it.
+    ///
+    /// Fault: move the details check ahead of `is_over_decode_limit` and let
+    /// it accept this status, or accept `TooLarge` in
+    /// `is_not_found_or_below_earliest_available`; this test then fails.
+    #[test]
+    fn decode_limit_refusal_stays_too_large_and_is_not_a_pruned_answer() {
+        let mapped = SuiGrpcClient::rpc_status_err(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 140000000 bytes, \
+             the limit is: 134217728 bytes",
+        ));
+        assert!(matches!(mapped, TransportError::TooLarge(_)), "{mapped:?}");
+        assert!(!mapped.is_not_found_or_below_earliest_available());
+    }
+
+    /// The readers' check accepts `NotFound` and `BelowEarliestAvailable`
+    /// and nothing else.
+    ///
+    /// Fault: accept `Network`, `Encoding` or `TooLarge` in
+    /// `is_not_found_or_below_earliest_available`; this test then fails.
+    #[test]
+    fn only_not_found_and_below_earliest_available_are_pruned_answers() {
+        assert!(TransportError::NotFound("gone".into()).is_not_found_or_below_earliest_available());
+        assert!(
+            TransportError::BelowEarliestAvailable("pruned".into())
+                .is_not_found_or_below_earliest_available()
+        );
+        for error in [
+            TransportError::Network("refused".into()),
+            TransportError::Encoding("bad bytes".into()),
+            TransportError::TooLarge("too big".into()),
+        ] {
+            assert!(
+                !error.is_not_found_or_below_earliest_available(),
+                "{error:?} is not a pruned answer"
+            );
+        }
+    }
+
     fn summary_counting(
         sequence_number: CheckpointSequenceNumber,
         network_total_transactions: u64,
@@ -2058,6 +2243,45 @@ mod tests {
         assert!(matches!(
             retry_part_read(Duration::ZERO, PART_READ_DEADLINE, read).await,
             Err(TransportError::Network(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), PART_READ_ATTEMPTS);
+    }
+
+    /// A part read that fails as `BelowEarliestAvailable` is retried exactly
+    /// as a `Network` failure is, and its later success is returned. One
+    /// that keeps failing stops at the cap with the same error.
+    ///
+    /// Fault: drop `BelowEarliestAvailable` from `retry_part_read`'s retry
+    /// arm; the first failure is then returned at once and this test fails.
+    #[tokio::test]
+    async fn a_part_read_is_retried_on_below_earliest_available_as_on_network() {
+        let calls = AtomicU32::new(0);
+        let read = || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call < 2 {
+                    Err(TransportError::BelowEarliestAvailable("pruned".into()))
+                } else {
+                    Ok(call)
+                }
+            }
+        };
+        assert_eq!(
+            retry_part_read(Duration::ZERO, PART_READ_DEADLINE, read)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = AtomicU32::new(0);
+        let read = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(TransportError::BelowEarliestAvailable("pruned".into())) }
+        };
+        assert!(matches!(
+            retry_part_read(Duration::ZERO, PART_READ_DEADLINE, read).await,
+            Err(TransportError::BelowEarliestAvailable(_))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), PART_READ_ATTEMPTS);
     }
