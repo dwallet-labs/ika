@@ -2259,6 +2259,33 @@ mod tests {
         }
     }
 
+    /// A served ledger that refuses a checkpoint read with Sui's
+    /// below-earliest-available status: the client returns
+    /// `BelowEarliestAvailable` with Sui's message, so the status details
+    /// survive the wire.
+    ///
+    /// Fault: drop the `is_below_earliest_available` arm from
+    /// `rpc_status_err`; the answer then comes back as `Network` and this
+    /// test fails.
+    #[tokio::test]
+    async fn a_served_below_earliest_available_checkpoint_answer_reaches_the_client_as_its_variant()
+    {
+        let mut ledger = mock_ledger();
+        ledger.checkpoint_refusal = Some(|| {
+            sui_status_with_error_info(
+                tonic::Code::OutOfRange,
+                proto::ErrorReason::BelowEarliestAvailable.as_str_name(),
+            )
+        });
+        let client = serve(Arc::new(ledger)).await;
+        match client.get_full_checkpoint(1).await {
+            Err(TransportError::BelowEarliestAvailable(message)) => {
+                assert_eq!(message, BELOW_EARLIEST_AVAILABLE_MESSAGE)
+            }
+            other => panic!("expected BelowEarliestAvailable, got {other:?}"),
+        }
+    }
+
     /// A plain `Unimplemented`, with no `NOT_SERVED_HERE` detail, stays
     /// `Network` on the epoch-record read: only Sui's reasoned answer is an
     /// absence.
@@ -2452,6 +2479,8 @@ mod tests {
         answers_every_sequence: bool,
         /// The status every epoch read fails with.
         epoch_refusal: Option<fn() -> tonic::Status>,
+        /// The status every checkpoint read fails with.
+        checkpoint_refusal: Option<fn() -> tonic::Status>,
         reads: Mutex<HashMap<TransactionDigest, u32>>,
         masks: Mutex<Vec<(String, Vec<String>)>>,
         finished: Mutex<Vec<TransactionDigest>>,
@@ -2492,6 +2521,9 @@ mod tests {
             &self,
             request: tonic::Request<proto::GetCheckpointRequest>,
         ) -> Result<tonic::Response<proto::GetCheckpointResponse>, tonic::Status> {
+            if let Some(refusal) = self.checkpoint_refusal {
+                return Err(refusal());
+            }
             let request = request.into_inner();
             match request.checkpoint_id {
                 Some(CheckpointId::SequenceNumber(seq))
@@ -2630,6 +2662,7 @@ mod tests {
             refused_once: None,
             answers_every_sequence: false,
             epoch_refusal: None,
+            checkpoint_refusal: None,
             reads: Mutex::new(HashMap::new()),
             masks: Mutex::new(Vec::new()),
             finished: Mutex::new(Vec::new()),
