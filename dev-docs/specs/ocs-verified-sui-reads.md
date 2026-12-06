@@ -671,7 +671,11 @@ dropping entries are layered:
   covers: those the pusher recorded as lost, and the operator's list (see
   *Archive backfill* under the cache fast path).
 - **Per-entry failure isolation**: the producer proves each listed child
-  separately. `NotFound` skips that child (above); so does an `Encoding`
+  separately. `NotFound` skips that child (above), as does
+  `BelowEarliestAvailable`, the gRPC client's mapping of Sui 1.85.1's
+  `OutOfRange` answer for a pruned defining checkpoint (reason
+  `BELOW_EARLIEST_AVAILABLE`; every `Network` error still fails the page);
+  so does an `Encoding`
   failure — something about that one child cannot be decoded or built,
   typically a defining checkpoint holding a transaction this binary cannot
   decode — counted by

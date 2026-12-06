@@ -515,6 +515,8 @@ struct ProvenDynamicFields {
 ///
 /// - `NotFound` skips the entry: not indexed yet (picked up next tick), or its
 ///   defining checkpoint is pruned and no exact snapshot exists.
+///   `BelowEarliestAvailable`, the gRPC client's mapping of Sui 1.85.1's
+///   `OutOfRange` answer for pruned data, is skipped the same way.
 /// - `Encoding` skips the entry: something about THIS entry cannot be decoded
 ///   or built — typically its defining checkpoint carries a transaction this
 ///   binary cannot decode. Failing the page instead hid every other child of
@@ -573,8 +575,11 @@ where
             // isn't indexed in a checkpoint yet). Skip and let the next
             // tick pick them up — relayer's listing is untrusted anyway,
             // so dropping a child only delays delivery, never breaks
-            // safety.
-            Err(TransportError::NotFound(_)) => {
+            // safety. Sui 1.85.1 and later answer a pruned defining
+            // checkpoint with `OutOfRange` and the reason
+            // `BELOW_EARLIEST_AVAILABLE`, which the gRPC client maps to
+            // `BelowEarliestAvailable`; it is skipped the same way.
+            Err(error) if error.is_not_found_or_below_earliest_available() => {
                 metrics
                     .dynamic_fields_walk_entries_skipped_transient_total
                     .inc();
@@ -2075,6 +2080,15 @@ mod tests {
         );
         assert_eq!(metrics.dynamic_fields_walk_entries_returned_total.get(), 2);
         assert!(warned.contains_key(&oversized));
+        // The decode-limit refusal is not a pruned answer. Fault: accept
+        // `TooLarge` as pruned in the walk; it is then counted as a transient
+        // skip and this assertion fails.
+        assert_eq!(
+            metrics
+                .dynamic_fields_walk_entries_skipped_transient_total
+                .get(),
+            0
+        );
     }
 
     /// NotFound keeps its existing meaning: skipped and reported, not a page
@@ -2113,6 +2127,53 @@ mod tests {
         assert_eq!(
             metrics
                 .dynamic_fields_walk_entries_skipped_encoding_total
+                .get(),
+            0
+        );
+    }
+
+    /// Sui 1.85.1 and later answer a pruned defining checkpoint with
+    /// `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE`, which the gRPC
+    /// client maps to `BelowEarliestAvailable`. The child is skipped and
+    /// reported as for `NotFound`, and the rest of the page is served.
+    ///
+    /// Fault: match only `TransportError::NotFound` in the walk's skip arm
+    /// again; the answer then fails the whole page and this test fails.
+    #[tokio::test]
+    async fn a_sui_below_earliest_available_entry_is_skipped_as_transient() {
+        let (committee, keys) = SuiCommittee::new_simple_test_committee();
+        let metrics = ProofProviderMetrics::new_for_testing();
+        let pruned = ObjectID::from_single_byte(0x01);
+        let prove = |id: ObjectID| {
+            let result = if id == pruned {
+                Err(sui_below_earliest_available_answer())
+            } else {
+                proven(&committee, &keys, id, 41)
+            };
+            async move { result }
+        };
+
+        let page = prove_listed_dynamic_fields(
+            vec![listed(0x01), listed(0x02)],
+            &metrics,
+            &unprovable_entry_cache(),
+            prove,
+        )
+        .await
+        .expect("Sui's below-earliest-available answer for one entry must not fail the page");
+
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.skipped_entry_ids, vec![pruned]);
+        assert_eq!(
+            metrics
+                .dynamic_fields_walk_entries_skipped_transient_total
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["dynamic_fields_page_entry", "network"])
                 .get(),
             0
         );
