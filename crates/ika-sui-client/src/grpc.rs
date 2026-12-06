@@ -963,6 +963,31 @@ impl SuiGrpcClient {
             && status_details::has_below_earliest_available(status.details())
     }
 
+    /// The status mapping of the epoch-record read
+    /// (`last_checkpoint_of_epoch`) alone. Sui 1.85.1 and later answer a past
+    /// epoch's record, on a fullnode without RPC indexes, with
+    /// `Unimplemented` and an `ErrorInfo` whose reason is `NOT_SERVED_HERE`.
+    /// Sui 1.83 answered the same read with `NotFound`, and the committee
+    /// ratchet then took its archive path. So this read maps that answer to
+    /// `NotFound` again. Every other status maps as `rpc_status_err` maps it.
+    /// It is not in `rpc_status_err`: other reads must not take this answer
+    /// for an absence.
+    fn epoch_record_status_err(status: tonic::Status) -> TransportError {
+        if Self::is_not_served_here(&status) {
+            TransportError::NotFound(status.message().to_string())
+        } else {
+            Self::rpc_status_err(status)
+        }
+    }
+
+    /// Whether `status` is Sui's answer for a read this fullnode does not
+    /// serve: the code is `Unimplemented`, and one of the status details is
+    /// an `ErrorInfo` whose reason is `NOT_SERVED_HERE`.
+    fn is_not_served_here(status: &tonic::Status) -> bool {
+        status.code() == tonic::Code::Unimplemented
+            && status_details::has_not_served_here(status.details())
+    }
+
     /// Whether `status` is tonic's own refusal of a response larger than the
     /// call's `max_decoding_message_size`. tonic 0.14 raises two statuses for
     /// it (`codec/decode.rs`): `OutOfRange` when the frame's declared length
@@ -1459,9 +1484,14 @@ impl SuiTransport for SuiGrpcClient {
         // found" — a pruned fullnode, or sui-state-direct serving current state
         // only) is a determinate condition the committee ratchet routes to its
         // pruned-boundary fallback chain. Collapsing it into `Network` made the
-        // ratchet retry it forever, invisibly.
+        // ratchet retry it forever, invisibly. Sui 1.85.1's answer for a past
+        // epoch on a fullnode without RPC indexes is mapped to `NotFound` too
+        // (`epoch_record_status_err`).
         let response = self
-            .gated(async move { rpc.ledger_client().get_epoch(request).await })
+            .gated_with(
+                async move { rpc.ledger_client().get_epoch(request).await },
+                Self::epoch_record_status_err,
+            )
             .await?
             .into_inner();
         let info = response
@@ -1701,6 +1731,20 @@ mod status_details {
     /// details is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`.
     /// Bytes or a detail that fail to decode count as absent.
     pub(super) fn has_below_earliest_available(details: &[u8]) -> bool {
+        has_reason(details, ErrorReason::BelowEarliestAvailable.as_str_name())
+    }
+
+    /// Whether `details` decode as a `google.rpc.Status` and one of its
+    /// details is an `ErrorInfo` whose reason is `NOT_SERVED_HERE`: Sui 1.85.1
+    /// and later give it, with the code `Unimplemented`, for a read this
+    /// fullnode does not serve, for example a past epoch's record on a
+    /// fullnode without RPC indexes (`not_served_here` in sui-rpc-api's
+    /// `reader.rs`). Bytes or a detail that fail to decode count as absent.
+    pub(super) fn has_not_served_here(details: &[u8]) -> bool {
+        has_reason(details, ErrorReason::NotServedHere.as_str_name())
+    }
+
+    fn has_reason(details: &[u8], reason: &str) -> bool {
         let Ok(status) = Status::decode(details) else {
             return false;
         };
@@ -1708,9 +1752,7 @@ mod status_details {
             .details
             .iter()
             .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
-            .any(|error_info| {
-                error_info.reason == ErrorReason::BelowEarliestAvailable.as_str_name()
-            })
+            .any(|error_info| error_info.reason == reason)
     }
 }
 
@@ -2172,6 +2214,97 @@ mod tests {
         }
     }
 
+    /// A status built the way Sui 1.85.2 builds `indexes_disabled()`
+    /// (`not_served_here` in sui-rpc-api's `reader.rs`), here under `code`:
+    /// the message, and as details a `google.rpc.Status` holding one
+    /// `ErrorInfo` whose reason is `NOT_SERVED_HERE` and whose `cause` is
+    /// `no_rpc_indexes`.
+    fn sui_not_served_here_status(code: tonic::Code) -> tonic::Status {
+        const MESSAGE: &str = "rpc indexes are disabled";
+        let error_info = ErrorInfo {
+            reason: proto::ErrorReason::NotServedHere.as_str_name().to_owned(),
+            domain: proto::ErrorReason::DOMAIN.to_owned(),
+            metadata: BTreeMap::from([("cause".to_owned(), "no_rpc_indexes".to_owned())]),
+        };
+        let details = RpcStatusDetails {
+            code: code.into(),
+            message: MESSAGE.to_owned(),
+            details: vec![
+                prost_types::Any::from_msg(&error_info).expect("an ErrorInfo always encodes"),
+            ],
+        };
+        let encoded = prost_types::Any::from_msg(&details)
+            .expect("a google.rpc.Status always encodes")
+            .value;
+        tonic::Status::with_details(code, MESSAGE, encoded.into())
+    }
+
+    /// A Sui 1.85.1 fullnode without RPC indexes answers a past epoch's
+    /// record with `Unimplemented` and `NOT_SERVED_HERE`. The epoch-record
+    /// read returns `NotFound` for it, as Sui 1.83 answered, so the committee
+    /// ratchet takes its archive path.
+    ///
+    /// Fault: read the epoch record through `gated` (`rpc_status_err`)
+    /// again; the answer then comes back as `Network` and this test fails.
+    #[tokio::test]
+    async fn the_epoch_record_read_returns_not_found_for_a_past_epoch_not_served_here() {
+        let mut ledger = mock_ledger();
+        ledger.epoch_refusal = Some(|| sui_not_served_here_status(tonic::Code::Unimplemented));
+        let client = serve(Arc::new(ledger)).await;
+        match client.last_checkpoint_of_epoch(3).await {
+            Err(TransportError::NotFound(message)) => {
+                assert_eq!(message, "rpc indexes are disabled")
+            }
+            other => panic!("a past epoch not served here must read as NotFound, got {other:?}"),
+        }
+    }
+
+    /// A plain `Unimplemented`, with no `NOT_SERVED_HERE` detail, stays
+    /// `Network` on the epoch-record read: only Sui's reasoned answer is an
+    /// absence.
+    ///
+    /// Fault: decide on the code alone in `is_not_served_here`; this answer
+    /// then comes back as `NotFound` and this test fails.
+    #[tokio::test]
+    async fn the_epoch_record_read_keeps_a_plain_unimplemented_as_network() {
+        let mut ledger = mock_ledger();
+        ledger.epoch_refusal = Some(|| tonic::Status::unimplemented("method not found"));
+        let client = serve(Arc::new(ledger)).await;
+        match client.last_checkpoint_of_epoch(3).await {
+            Err(TransportError::Network(_)) => {}
+            other => panic!("a plain Unimplemented must stay Network, got {other:?}"),
+        }
+    }
+
+    /// The `NOT_SERVED_HERE` detail under another code keeps that code's
+    /// mapping on the epoch-record read: `Internal` stays `Network` and
+    /// `NotFound` stays `NotFound`. Every other read maps Sui's
+    /// `NOT_SERVED_HERE` answer as before, to `Network`.
+    ///
+    /// Fault: drop the `Unimplemented` check from `is_not_served_here`, or
+    /// move the mapping into `rpc_status_err`; one of these then maps
+    /// differently and this test fails.
+    #[test]
+    fn not_served_here_under_another_code_or_on_another_read_keeps_its_mapping() {
+        match SuiGrpcClient::epoch_record_status_err(sui_not_served_here_status(
+            tonic::Code::Internal,
+        )) {
+            TransportError::Network(_) => {}
+            other => panic!("Internal must stay Network, got {other:?}"),
+        }
+        match SuiGrpcClient::epoch_record_status_err(sui_not_served_here_status(
+            tonic::Code::NotFound,
+        )) {
+            TransportError::NotFound(_) => {}
+            other => panic!("NotFound must stay NotFound, got {other:?}"),
+        }
+        match SuiGrpcClient::rpc_status_err(sui_not_served_here_status(tonic::Code::Unimplemented))
+        {
+            TransportError::Network(_) => {}
+            other => panic!("another read must keep NOT_SERVED_HERE as Network, got {other:?}"),
+        }
+    }
+
     fn summary_counting(
         sequence_number: CheckpointSequenceNumber,
         network_total_transactions: u64,
@@ -2317,6 +2450,8 @@ mod tests {
         refused_once: Option<TransactionDigest>,
         /// Answer a checkpoint read of any sequence number with checkpoint 1.
         answers_every_sequence: bool,
+        /// The status every epoch read fails with.
+        epoch_refusal: Option<fn() -> tonic::Status>,
         reads: Mutex<HashMap<TransactionDigest, u32>>,
         masks: Mutex<Vec<(String, Vec<String>)>>,
         finished: Mutex<Vec<TransactionDigest>>,
@@ -2343,6 +2478,16 @@ mod tests {
 
     #[async_trait]
     impl LedgerService for MockLedger {
+        async fn get_epoch(
+            &self,
+            _request: tonic::Request<proto::GetEpochRequest>,
+        ) -> Result<tonic::Response<proto::GetEpochResponse>, tonic::Status> {
+            Err(self
+                .epoch_refusal
+                .map(|refusal| refusal())
+                .unwrap_or_else(|| tonic::Status::unimplemented("no epoch answer set")))
+        }
+
         async fn get_checkpoint(
             &self,
             request: tonic::Request<proto::GetCheckpointRequest>,
@@ -2484,6 +2629,7 @@ mod tests {
             delays: HashMap::new(),
             refused_once: None,
             answers_every_sequence: false,
+            epoch_refusal: None,
             reads: Mutex::new(HashMap::new()),
             masks: Mutex::new(Vec::new()),
             finished: Mutex::new(Vec::new()),

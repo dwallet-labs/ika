@@ -358,7 +358,11 @@ The gRPC client maps the epoch-record "not found" status to
 a retryable `Network` error, which made a boot against a history-less source
 spin forever in a 30-second retry loop with no health signal (the 2026-07
 testnet incident: three validators restarted on `sui_state_direct` and their
-entire MPC stacks sat dead behind `MissingCommittee` retries). The chain:
+entire MPC stacks sat dead behind `MissingCommittee` retries). For the
+same reason the epoch-record read, and no other read, maps Sui's answer for a
+past epoch on a fullnode without RPC indexes to `NotFound`: from Sui 1.85.1
+that answer is `Unimplemented` with an `ErrorInfo` whose reason is
+`NOT_SERVED_HERE`, where earlier versions answered `NotFound`. The chain:
 the ratchet first tries the resolved **Sui checkpoint archive** — an explicit
 `sui_checkpoint_archive` config wins verbatim; with none configured, mainnet
 and testnet default to the network's public checkpoint store
