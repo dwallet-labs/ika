@@ -50,7 +50,7 @@ use ika_network::sui_state_mirror::{
 use ika_sui_client::genesis::{compiled_in_chain_identifier, load_and_verify_sui_genesis};
 use ika_sui_client::grpc::SuiGrpcClient;
 use ika_sui_client::rate_limit::RateLimitGate;
-use ika_sui_client::transport::{SuiTransport, TransportError};
+use ika_sui_client::transport::SuiTransport;
 use sui_types::base_types::ObjectID;
 use tracing::{info, warn};
 use typed_store::TypedStoreError;
@@ -681,10 +681,14 @@ async fn probe_artifacts_digest(transport: &Arc<dyn SuiTransport>) -> Result<(),
     // right now — skip the probe instead of failing the boot; the verifier
     // stack downstream consumes artifacts digests per checkpoint and still
     // fails loudly on a chain that truly lacks them. A missing digest on a
-    // FETCHED checkpoint stays a definitive, fatal answer.
+    // FETCHED checkpoint stays a definitive, fatal answer. Sui 1.85.1 and
+    // later answer both reads below the window with `OutOfRange` and the
+    // reason `BELOW_EARLIEST_AVAILABLE`, which the gRPC client maps to
+    // `BelowEarliestAvailable`; it is the same answer as `NotFound`.
     let summary = match transport.get_latest_checkpoint().await {
         Ok(summary) => summary,
-        Err(TransportError::NotFound(reason)) => {
+        Err(error) if error.is_not_found_or_below_earliest_available() => {
+            let reason = error.to_string();
             warn!(
                 reason,
                 "artifacts-digest probe skipped: latest checkpoint unavailable                  (fullnode pruning at head); the verifier stack still enforces                  digests per checkpoint"
@@ -700,7 +704,8 @@ async fn probe_artifacts_digest(transport: &Arc<dyn SuiTransport>) -> Result<(),
     let seq = *summary.sequence_number();
     let data = match transport.get_full_checkpoint(seq).await {
         Ok(data) => data,
-        Err(TransportError::NotFound(reason)) => {
+        Err(error) if error.is_not_found_or_below_earliest_available() => {
+            let reason = error.to_string();
             warn!(
                 seq,
                 reason,
@@ -734,7 +739,7 @@ mod tests {
 
     use async_trait::async_trait;
     use ika_config::node::{SuiChainIdentifier, SuiDataSource};
-    use ika_sui_client::transport::{DynamicFieldPage, ExecutedTransaction};
+    use ika_sui_client::transport::{DynamicFieldPage, ExecutedTransaction, TransportError};
     use sui_types::base_types::{ObjectID, SequenceNumber, TransactionDigest};
     use sui_types::committee::Committee;
     use sui_types::digests::CheckpointDigest;
@@ -751,6 +756,25 @@ mod tests {
     /// restarting inside such a window died on the artifacts-digest probe.
     struct PrunedAtHeadStub {
         latest: Option<CertifiedCheckpointSummary>,
+        /// The answer for the pruned reads. `None` is Sui 1.83's `NotFound`.
+        pruned_answer: Option<TransportError>,
+    }
+
+    impl PrunedAtHeadStub {
+        fn pruned_answer(&self, seq: CheckpointSequenceNumber) -> TransportError {
+            self.pruned_answer
+                .clone()
+                .unwrap_or_else(|| TransportError::NotFound(format!("Checkpoint {seq} not found")))
+        }
+    }
+
+    /// Sui 1.85.1's answer for a read below the fullnode's lowest kept
+    /// checkpoint, as the gRPC client maps it.
+    fn sui_below_earliest_available_answer() -> TransportError {
+        TransportError::BelowEarliestAvailable(
+            "requested data below earliest available; lowest available checkpoint is 251000000"
+                .into(),
+        )
     }
 
     #[async_trait]
@@ -758,17 +782,13 @@ mod tests {
         async fn get_latest_checkpoint(
             &self,
         ) -> Result<CertifiedCheckpointSummary, TransportError> {
-            self.latest
-                .clone()
-                .ok_or_else(|| TransportError::NotFound("Checkpoint 28166 not found".into()))
+            self.latest.clone().ok_or_else(|| self.pruned_answer(28166))
         }
         async fn get_full_checkpoint(
             &self,
             seq: CheckpointSequenceNumber,
         ) -> Result<CheckpointData, TransportError> {
-            Err(TransportError::NotFound(format!(
-                "Checkpoint {seq} not found"
-            )))
+            Err(self.pruned_answer(seq))
         }
         async fn get_chain_identifier(&self) -> Result<String, TransportError> {
             unimplemented!()
@@ -830,7 +850,10 @@ mod tests {
     /// must skip (transient availability), not abort the boot.
     #[tokio::test]
     async fn artifacts_probe_skips_when_latest_is_pruned_at_head() {
-        let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub { latest: None });
+        let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub {
+            latest: None,
+            pruned_answer: None,
+        });
         probe_artifacts_digest(&transport)
             .await
             .expect("a pruned-at-head latest must not fail the boot probe");
@@ -858,10 +881,89 @@ mod tests {
             CertifiedCheckpointSummary::new_from_keypairs_for_testing(summary, &keys, &committee);
         let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub {
             latest: Some(latest),
+            pruned_answer: None,
         });
         probe_artifacts_digest(&transport)
             .await
             .expect("content pruned between reads must not fail the boot probe");
+    }
+
+    /// A signed latest checkpoint summary at sequence 28166.
+    fn signed_latest_summary() -> CertifiedCheckpointSummary {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let contents = CheckpointContents::new_with_digests_only_for_tests(vec![]);
+        let summary = CheckpointSummary {
+            epoch: committee.epoch(),
+            sequence_number: 28166,
+            network_total_transactions: 0,
+            content_digest: *contents.digest(),
+            previous_digest: None,
+            epoch_rolling_gas_cost_summary: GasCostSummary::default(),
+            timestamp_ms: 0,
+            checkpoint_commitments: vec![],
+            end_of_epoch_data: None,
+            version_specific_data: Vec::new(),
+        };
+        CertifiedCheckpointSummary::new_from_keypairs_for_testing(summary, &keys, &committee)
+    }
+
+    /// Sui 1.85.1 and later answer the latest checkpoint read with
+    /// `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE` while the
+    /// fullnode prunes at head, which the gRPC client maps to
+    /// `BelowEarliestAvailable`. The probe skips, as it does for `NotFound`.
+    ///
+    /// Fault: match only `TransportError::NotFound` on the latest checkpoint
+    /// read again; the probe then fails the boot and this test fails.
+    #[tokio::test]
+    async fn artifacts_probe_skips_when_sui_answers_latest_below_earliest_available() {
+        let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub {
+            latest: None,
+            pruned_answer: Some(sui_below_earliest_available_answer()),
+        });
+        probe_artifacts_digest(&transport).await.expect(
+            "Sui's below-earliest-available answer for the latest must not fail the boot probe",
+        );
+    }
+
+    /// The latest summary reads fine, and Sui 1.85.1 answers the content
+    /// read with `BelowEarliestAvailable`. The probe skips, as it does for
+    /// `NotFound`.
+    ///
+    /// Fault: match only `TransportError::NotFound` on the content read
+    /// again; the probe then fails the boot and this test fails.
+    #[tokio::test]
+    async fn artifacts_probe_skips_when_sui_answers_content_below_earliest_available() {
+        let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub {
+            latest: Some(signed_latest_summary()),
+            pruned_answer: Some(sui_below_earliest_available_answer()),
+        });
+        probe_artifacts_digest(&transport).await.expect(
+            "Sui's below-earliest-available answer for the content must not fail the boot probe",
+        );
+    }
+
+    /// tonic's decode-limit refusal of the content read stays `TooLarge`,
+    /// which is not a pruned answer, so the probe still fails the boot.
+    ///
+    /// Fault: accept `TooLarge` as pruned on the content read; the probe
+    /// then skips and this test fails.
+    #[tokio::test]
+    async fn artifacts_probe_does_not_skip_a_decode_limit_refusal() {
+        let transport: Arc<dyn SuiTransport> = Arc::new(PrunedAtHeadStub {
+            latest: Some(signed_latest_summary()),
+            pruned_answer: Some(TransportError::TooLarge(
+                "Error, decoded message length too large: found 140000000 bytes, the limit \
+                 is: 134217728 bytes"
+                    .into(),
+            )),
+        });
+        let error = probe_artifacts_digest(&transport)
+            .await
+            .expect_err("a decode-limit refusal is not a pruned checkpoint");
+        assert!(
+            matches!(&error, SetupError::Transport(text) if text.contains("response too large")),
+            "got {error:?}"
+        );
     }
 
     /// Minimal `SuiConnectorConfig` for `resolve_bootstrap_plan`: only the

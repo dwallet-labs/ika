@@ -463,13 +463,20 @@ pub type ProofBuildResult = Result<
 /// the object as the node's Sui source reports it now. Returns the result and
 /// whether the snapshot was used. Public so connector-level tests can drive the
 /// exact rule the provider applies.
+///
+/// Sui 1.85.1 and later answer a read of a pruned checkpoint or transaction
+/// with `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE`, which the
+/// gRPC client maps to `BelowEarliestAvailable`. That answer takes the
+/// fallback too. With no exact snapshot, the build's own error is returned
+/// unchanged.
 pub fn recover_pruned_proof(
     result: ProofBuildResult,
     proof_snapshot_cache: Option<&dyn ProofSnapshotCache>,
     current_object_ref: ObjectRef,
 ) -> (ProofBuildResult, bool) {
-    let Err(TransportError::NotFound(reason)) = result else {
-        return (result, false);
+    let error = match result {
+        Err(error) if error.is_not_found_or_below_earliest_available() => error,
+        other => return (other, false),
     };
     let recovered = proof_snapshot_cache
         .and_then(|cache| cache.get_proof_snapshot(current_object_ref.0))
@@ -477,13 +484,15 @@ pub fn recover_pruned_proof(
         .map(|(entry, summary)| (entry.checkpoint_seq, entry, summary));
     match recovered {
         Some(recovered) => (Ok(recovered), true),
-        None => (Err(TransportError::NotFound(reason)), false),
+        None => (Err(error), false),
     }
 }
 
 fn record_proof_build_failure(metrics: &ProofProviderMetrics, kind: &str, err: &TransportError) {
     let reason = match err {
-        TransportError::NotFound(_) => "not_found",
+        // Sui's below-earliest-available answer is the pruned-data answer Sui
+        // 1.83 gave as `NotFound`, so it counts under the same label.
+        TransportError::NotFound(_) | TransportError::BelowEarliestAvailable(_) => "not_found",
         TransportError::Encoding(_) => "encoding",
         TransportError::Network(_) => "network",
         TransportError::TooLarge(_) => "too_large",
@@ -508,6 +517,8 @@ struct ProvenDynamicFields {
 ///
 /// - `NotFound` skips the entry: not indexed yet (picked up next tick), or its
 ///   defining checkpoint is pruned and no exact snapshot exists.
+///   `BelowEarliestAvailable`, the gRPC client's mapping of Sui 1.85.1's
+///   `OutOfRange` answer for pruned data, is skipped the same way.
 /// - `Encoding` skips the entry: something about THIS entry cannot be decoded
 ///   or built — typically its defining checkpoint carries a transaction this
 ///   binary cannot decode. Failing the page instead hid every other child of
@@ -566,8 +577,11 @@ where
             // isn't indexed in a checkpoint yet). Skip and let the next
             // tick pick them up — relayer's listing is untrusted anyway,
             // so dropping a child only delays delivery, never breaks
-            // safety.
-            Err(TransportError::NotFound(_)) => {
+            // safety. Sui 1.85.1 and later answer a pruned defining
+            // checkpoint with `OutOfRange` and the reason
+            // `BELOW_EARLIEST_AVAILABLE`, which the gRPC client maps to
+            // `BelowEarliestAvailable`; it is skipped the same way.
+            Err(error) if error.is_not_found_or_below_earliest_available() => {
                 metrics
                     .dynamic_fields_walk_entries_skipped_transient_total
                     .inc();
@@ -1768,6 +1782,118 @@ mod tests {
         assert!(matches!(rejected, Err(TransportError::NotFound(_))));
     }
 
+    /// A proof build that fails with `BelowEarliestAvailable` is counted
+    /// under the failure reason "not_found", as Sui 1.83's `NotFound` for
+    /// pruned data was, and not under "network".
+    ///
+    /// Fault: count `BelowEarliestAvailable` under "network" in
+    /// `record_proof_build_failure` again; this test then fails.
+    #[test]
+    fn a_below_earliest_available_build_failure_is_counted_as_not_found() {
+        let metrics = ProofProviderMetrics::new_for_testing();
+        record_proof_build_failure(
+            &metrics,
+            "object",
+            &TransportError::BelowEarliestAvailable("pruned".into()),
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["object", "not_found"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["object", "network"])
+                .get(),
+            0
+        );
+    }
+
+    /// Sui 1.85.1's answer for a read below the fullnode's lowest kept
+    /// checkpoint, as the gRPC client maps it.
+    fn sui_below_earliest_available_answer() -> TransportError {
+        TransportError::BelowEarliestAvailable(
+            "requested data below earliest available; lowest available checkpoint is 251000000"
+                .into(),
+        )
+    }
+
+    /// Sui 1.85.1 and later answer a pruned defining checkpoint or
+    /// transaction with `OutOfRange` and the reason
+    /// `BELOW_EARLIEST_AVAILABLE`, which the gRPC client maps to
+    /// `BelowEarliestAvailable`. The fallback serves the exact current
+    /// snapshot for it, as for `NotFound`. With no exact snapshot the
+    /// build's own error comes back unchanged.
+    ///
+    /// Fault: match only `TransportError::NotFound` in `recover_pruned_proof`
+    /// again; the snapshot is then not served and this test fails.
+    #[test]
+    fn pruned_proof_reuses_an_exact_snapshot_on_sui_below_earliest_available_answer() {
+        let (committee, keys) = SuiCommittee::new_simple_test_committee();
+        let id = ObjectID::from_single_byte(0xA1);
+        let owner = Owner::ObjectOwner(ObjectID::from_single_byte(0xB2).into());
+        let cached_object = Object::with_id_owner_version_for_testing(
+            id,
+            SequenceNumber::from(7u64),
+            owner.clone(),
+        );
+        let cache = snapshot_cache(&committee, &keys, 42, &cached_object);
+
+        let (recovered, cache_hit) = recover_pruned_proof(
+            Err(sui_below_earliest_available_answer()),
+            Some(&cache),
+            cached_object.compute_object_reference(),
+        );
+        assert!(cache_hit);
+        let (_, entry, _) = recovered.expect("exact-current snapshot must recover the proof");
+        assert_eq!(
+            entry.object.compute_object_reference(),
+            cached_object.compute_object_reference()
+        );
+
+        let newer_object =
+            Object::with_id_owner_version_for_testing(id, SequenceNumber::from(8u64), owner);
+        let (rejected, cache_hit) = recover_pruned_proof(
+            Err(sui_below_earliest_available_answer()),
+            Some(&cache),
+            newer_object.compute_object_reference(),
+        );
+        assert!(!cache_hit);
+        assert!(
+            matches!(&rejected, Err(TransportError::BelowEarliestAvailable(_))),
+            "with no exact snapshot the build's own error comes back unchanged, got {rejected:?}"
+        );
+    }
+
+    /// tonic's decode-limit refusal is `TooLarge`, not a pruned answer: the
+    /// fallback does not serve a snapshot for it, even an exact one.
+    ///
+    /// Fault: accept `TooLarge` as pruned in `recover_pruned_proof`; the
+    /// snapshot is then served and this test fails.
+    #[test]
+    fn pruned_proof_fallback_does_not_take_a_decode_limit_refusal() {
+        let (committee, keys) = SuiCommittee::new_simple_test_committee();
+        let cached_object = Object::with_id_owner_version_for_testing(
+            ObjectID::from_single_byte(0xA1),
+            SequenceNumber::from(7u64),
+            Owner::ObjectOwner(ObjectID::from_single_byte(0xB2).into()),
+        );
+        let cache = snapshot_cache(&committee, &keys, 42, &cached_object);
+
+        let (result, cache_hit) = recover_pruned_proof(
+            Err(TransportError::TooLarge(
+                "Error, decoded message length too large".into(),
+            )),
+            Some(&cache),
+            cached_object.compute_object_reference(),
+        );
+        assert!(!cache_hit);
+        assert!(matches!(result, Err(TransportError::TooLarge(_))));
+    }
+
     fn listed(byte: u8) -> DynamicFieldEntry {
         DynamicFieldEntry {
             object_id: ObjectID::from_single_byte(byte),
@@ -1963,6 +2089,15 @@ mod tests {
         );
         assert_eq!(metrics.dynamic_fields_walk_entries_returned_total.get(), 2);
         assert!(warned.contains_key(&oversized));
+        // The decode-limit refusal is not a pruned answer. Fault: accept
+        // `TooLarge` as pruned in the walk; it is then counted as a transient
+        // skip and this assertion fails.
+        assert_eq!(
+            metrics
+                .dynamic_fields_walk_entries_skipped_transient_total
+                .get(),
+            0
+        );
     }
 
     /// NotFound keeps its existing meaning: skipped and reported, not a page
@@ -2001,6 +2136,53 @@ mod tests {
         assert_eq!(
             metrics
                 .dynamic_fields_walk_entries_skipped_encoding_total
+                .get(),
+            0
+        );
+    }
+
+    /// Sui 1.85.1 and later answer a pruned defining checkpoint with
+    /// `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE`, which the gRPC
+    /// client maps to `BelowEarliestAvailable`. The child is skipped and
+    /// reported as for `NotFound`, and the rest of the page is served.
+    ///
+    /// Fault: match only `TransportError::NotFound` in the walk's skip arm
+    /// again; the answer then fails the whole page and this test fails.
+    #[tokio::test]
+    async fn a_sui_below_earliest_available_entry_is_skipped_as_transient() {
+        let (committee, keys) = SuiCommittee::new_simple_test_committee();
+        let metrics = ProofProviderMetrics::new_for_testing();
+        let pruned = ObjectID::from_single_byte(0x01);
+        let prove = |id: ObjectID| {
+            let result = if id == pruned {
+                Err(sui_below_earliest_available_answer())
+            } else {
+                proven(&committee, &keys, id, 41)
+            };
+            async move { result }
+        };
+
+        let page = prove_listed_dynamic_fields(
+            vec![listed(0x01), listed(0x02)],
+            &metrics,
+            &unprovable_entry_cache(),
+            prove,
+        )
+        .await
+        .expect("Sui's below-earliest-available answer for one entry must not fail the page");
+
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.skipped_entry_ids, vec![pruned]);
+        assert_eq!(
+            metrics
+                .dynamic_fields_walk_entries_skipped_transient_total
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["dynamic_fields_page_entry", "network"])
                 .get(),
             0
         );

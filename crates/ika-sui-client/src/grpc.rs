@@ -156,8 +156,9 @@ pub const PART_READ_MAX_DURATION: Duration = Duration::from_millis(
 );
 
 /// Run one part read, and run it again, up to [`PART_READ_ATTEMPTS`] times
-/// in all, while it fails as `Network`, waiting `first_delay` and then twice
-/// as long before each retry. A try that takes longer than `deadline` fails
+/// in all, while it fails as `Network` or `BelowEarliestAvailable` (which is
+/// treated as `Network` here), waiting `first_delay` and then twice as long
+/// before each retry. A try that takes longer than `deadline` fails
 /// as `Network`. Any other outcome is returned at once.
 async fn retry_part_read<T, F, Fut>(
     first_delay: Duration,
@@ -171,7 +172,9 @@ where
     let mut delay = first_delay;
     for _ in 1..PART_READ_ATTEMPTS {
         match read_within(deadline, read()).await {
-            Err(TransportError::Network(reason)) => {
+            Err(
+                TransportError::Network(reason) | TransportError::BelowEarliestAvailable(reason),
+            ) => {
                 tracing::debug!(reason, ?delay, "part read failed; retrying it");
                 sleep(delay).await;
                 delay *= 2;
@@ -932,14 +935,57 @@ impl SuiGrpcClient {
     /// generic transport errors. Used for the read methods that have
     /// "object/transaction/checkpoint not found" as a meaningful — and
     /// frequently transient — outcome.
+    ///
+    /// Sui 1.85.1 and later answer a read of pruned data with `OutOfRange`
+    /// and a `BELOW_EARLIEST_AVAILABLE` reason in the status details. That
+    /// answer maps to `BelowEarliestAvailable`. tonic's own decode-limit
+    /// refusal is also `OutOfRange`, but carries no such details, so it is
+    /// checked first and stays `TooLarge`.
     fn rpc_status_err(status: tonic::Status) -> TransportError {
         if status.code() == tonic::Code::NotFound {
             TransportError::NotFound(status.message().to_string())
         } else if Self::is_over_decode_limit(&status) {
             TransportError::TooLarge(status.message().to_string())
+        } else if Self::is_below_earliest_available(&status) {
+            TransportError::BelowEarliestAvailable(status.message().to_string())
         } else {
             TransportError::Network(status.to_string())
         }
+    }
+
+    /// Whether `status` is Sui's answer for a read below the lowest
+    /// checkpoint the fullnode still serves: the code is `OutOfRange`, the
+    /// status details decode as a `google.rpc.Status`, and one of its details
+    /// is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`. Any
+    /// detail that fails to decode counts as absent.
+    fn is_below_earliest_available(status: &tonic::Status) -> bool {
+        status.code() == tonic::Code::OutOfRange
+            && status_details::has_below_earliest_available(status.details())
+    }
+
+    /// The status mapping of the epoch-record read
+    /// (`last_checkpoint_of_epoch`) alone. Sui 1.85.1 and later answer a past
+    /// epoch's record, on a fullnode without RPC indexes, with
+    /// `Unimplemented` and an `ErrorInfo` whose reason is `NOT_SERVED_HERE`.
+    /// Sui 1.83 answered the same read with `NotFound`, and the committee
+    /// ratchet then took its archive path. So this read maps that answer to
+    /// `NotFound` again. Every other status maps as `rpc_status_err` maps it.
+    /// It is not in `rpc_status_err`: other reads must not take this answer
+    /// for an absence.
+    fn epoch_record_status_err(status: tonic::Status) -> TransportError {
+        if Self::is_not_served_here(&status) {
+            TransportError::NotFound(status.message().to_string())
+        } else {
+            Self::rpc_status_err(status)
+        }
+    }
+
+    /// Whether `status` is Sui's answer for a read this fullnode does not
+    /// serve: the code is `Unimplemented`, and one of the status details is
+    /// an `ErrorInfo` whose reason is `NOT_SERVED_HERE`.
+    fn is_not_served_here(status: &tonic::Status) -> bool {
+        status.code() == tonic::Code::Unimplemented
+            && status_details::has_not_served_here(status.details())
     }
 
     /// Whether `status` is tonic's own refusal of a response larger than the
@@ -1438,9 +1484,14 @@ impl SuiTransport for SuiGrpcClient {
         // found" — a pruned fullnode, or sui-state-direct serving current state
         // only) is a determinate condition the committee ratchet routes to its
         // pruned-boundary fallback chain. Collapsing it into `Network` made the
-        // ratchet retry it forever, invisibly.
+        // ratchet retry it forever, invisibly. Sui 1.85.1's answer for a past
+        // epoch on a fullnode without RPC indexes is mapped to `NotFound` too
+        // (`epoch_record_status_err`).
         let response = self
-            .gated(async move { rpc.ledger_client().get_epoch(request).await })
+            .gated_with(
+                async move { rpc.ledger_client().get_epoch(request).await },
+                Self::epoch_record_status_err,
+            )
             .await?
             .into_inner();
         let info = response
@@ -1667,6 +1718,44 @@ impl SuiWriter for SuiGrpcClient {
     }
 }
 
+/// Decoding of the `google.rpc.Status` that Sui puts in a gRPC status's
+/// details. It is a module of its own so that `prost::Message`, which the
+/// decode needs, is in scope only here: elsewhere in this file its `merge`
+/// would clash with `sui_rpc::merge::Merge::merge` on the proto types.
+mod status_details {
+    use prost::Message as _;
+    use sui_rpc::proto::google::rpc::{ErrorInfo, Status};
+    use sui_rpc::proto::sui::rpc::v2::ErrorReason;
+
+    /// Whether `details` decode as a `google.rpc.Status` and one of its
+    /// details is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`.
+    /// Bytes or a detail that fail to decode count as absent.
+    pub(super) fn has_below_earliest_available(details: &[u8]) -> bool {
+        has_reason(details, ErrorReason::BelowEarliestAvailable.as_str_name())
+    }
+
+    /// Whether `details` decode as a `google.rpc.Status` and one of its
+    /// details is an `ErrorInfo` whose reason is `NOT_SERVED_HERE`: Sui 1.85.1
+    /// and later give it, with the code `Unimplemented`, for a read this
+    /// fullnode does not serve, for example a past epoch's record on a
+    /// fullnode without RPC indexes (`not_served_here` in sui-rpc-api's
+    /// `reader.rs`). Bytes or a detail that fail to decode count as absent.
+    pub(super) fn has_not_served_here(details: &[u8]) -> bool {
+        has_reason(details, ErrorReason::NotServedHere.as_str_name())
+    }
+
+    fn has_reason(details: &[u8], reason: &str) -> bool {
+        let Ok(status) = Status::decode(details) else {
+            return false;
+        };
+        status
+            .details
+            .iter()
+            .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
+            .any(|error_info| error_info.reason == reason)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1680,6 +1769,7 @@ mod tests {
     use proto::ledger_service_server::{LedgerService, LedgerServiceServer};
     use sui_rpc::field::FieldMaskTree;
     use sui_rpc::merge::Merge;
+    use sui_rpc::proto::google::rpc::{ErrorInfo, Status as RpcStatusDetails};
     use sui_types::digests::CheckpointContentsDigest;
     use sui_types::effects::EffectsObjectChange;
     use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
@@ -1971,6 +2061,277 @@ mod tests {
         }
     }
 
+    /// The message Sui 1.85.2 writes for a read below the lowest checkpoint
+    /// it serves, here with lowest checkpoint 9.
+    const BELOW_EARLIEST_AVAILABLE_MESSAGE: &str =
+        "requested data below earliest available; lowest available checkpoint is 9";
+
+    /// A status built the way Sui 1.85.2 builds its answer for a read below
+    /// the lowest checkpoint it serves (`below_serving_floor` and the
+    /// `RpcError` to `tonic::Status` conversion in sui-rpc-api): the code,
+    /// the message, and as details a prost-encoded `google.rpc.Status`
+    /// holding one `ErrorInfo` in the `sui.io` domain with the given reason.
+    fn sui_status_with_error_info(code: tonic::Code, reason: &str) -> tonic::Status {
+        let error_info = ErrorInfo {
+            reason: reason.to_owned(),
+            domain: proto::ErrorReason::DOMAIN.to_owned(),
+            metadata: BTreeMap::from([("lowestAvailableCheckpoint".to_owned(), "9".to_owned())]),
+        };
+        let details = RpcStatusDetails {
+            code: code.into(),
+            message: BELOW_EARLIEST_AVAILABLE_MESSAGE.to_owned(),
+            details: vec![
+                prost_types::Any::from_msg(&error_info).expect("an ErrorInfo always encodes"),
+            ],
+        };
+        // `Any::from_msg` holds the prost encoding of `details` in `value`,
+        // so no `prost::Message` import is needed here, where its `merge`
+        // would clash with `Merge::merge`.
+        let encoded = prost_types::Any::from_msg(&details)
+            .expect("a google.rpc.Status always encodes")
+            .value;
+        tonic::Status::with_details(code, BELOW_EARLIEST_AVAILABLE_MESSAGE, encoded.into())
+    }
+
+    /// Sui's answer for pruned data, `OutOfRange` with a
+    /// `BELOW_EARLIEST_AVAILABLE` `ErrorInfo` in its details, maps to
+    /// `BelowEarliestAvailable` carrying Sui's message.
+    ///
+    /// Fault: drop the `is_below_earliest_available` branch from
+    /// `rpc_status_err`, or decode the details wrongly; the answer then maps
+    /// to `Network` and this test fails.
+    #[test]
+    fn sui_below_earliest_available_answer_maps_to_its_own_variant() {
+        let status = sui_status_with_error_info(
+            tonic::Code::OutOfRange,
+            proto::ErrorReason::BelowEarliestAvailable.as_str_name(),
+        );
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::BelowEarliestAvailable(message) => {
+                assert_eq!(message, BELOW_EARLIEST_AVAILABLE_MESSAGE)
+            }
+            other => {
+                panic!("Sui's pruned-data answer must be BelowEarliestAvailable, got {other:?}")
+            }
+        }
+    }
+
+    /// An `OutOfRange` with Sui's message but no details is not Sui's
+    /// pruned-data answer: the mapping reads the details, not the text.
+    ///
+    /// Fault: decide on the code or the message alone; this status then maps
+    /// to `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn out_of_range_without_details_stays_network() {
+        let status = tonic::Status::out_of_range(BELOW_EARLIEST_AVAILABLE_MESSAGE);
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::Network(_) => {}
+            other => panic!("OutOfRange with no details must stay Network, got {other:?}"),
+        }
+    }
+
+    /// An `OutOfRange` whose `ErrorInfo` names another reason, here Sui's
+    /// `ABOVE_LATEST_AVAILABLE`, is not a pruned-data answer.
+    ///
+    /// Fault: accept any `ErrorInfo` under `OutOfRange`; this status then
+    /// maps to `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn out_of_range_with_another_reason_stays_network() {
+        let status = sui_status_with_error_info(
+            tonic::Code::OutOfRange,
+            proto::ErrorReason::AboveLatestAvailable.as_str_name(),
+        );
+        match SuiGrpcClient::rpc_status_err(status) {
+            TransportError::Network(_) => {}
+            other => panic!("another ErrorInfo reason must stay Network, got {other:?}"),
+        }
+    }
+
+    /// The `BELOW_EARLIEST_AVAILABLE` `ErrorInfo` under another code is not
+    /// the pruned-data answer: under `Internal` it stays `Network`, and under
+    /// `NotFound` it stays `NotFound`.
+    ///
+    /// Fault: drop the `OutOfRange` code check from
+    /// `is_below_earliest_available`, or check the details before
+    /// `NotFound`; one of these statuses then maps to
+    /// `BelowEarliestAvailable` and this test fails.
+    #[test]
+    fn below_earliest_available_reason_under_another_code_keeps_that_codes_mapping() {
+        let reason = proto::ErrorReason::BelowEarliestAvailable.as_str_name();
+        match SuiGrpcClient::rpc_status_err(sui_status_with_error_info(
+            tonic::Code::Internal,
+            reason,
+        )) {
+            TransportError::Network(_) => {}
+            other => panic!("Internal must stay Network, got {other:?}"),
+        }
+        match SuiGrpcClient::rpc_status_err(sui_status_with_error_info(
+            tonic::Code::NotFound,
+            reason,
+        )) {
+            TransportError::NotFound(_) => {}
+            other => panic!("NotFound must stay NotFound, got {other:?}"),
+        }
+    }
+
+    /// tonic's decode-limit refusal, also `OutOfRange`, stays `TooLarge`,
+    /// and the pruned-data check does not accept it.
+    ///
+    /// Fault: move the details check ahead of `is_over_decode_limit` and let
+    /// it accept this status, or accept `TooLarge` in
+    /// `is_not_found_or_below_earliest_available`; this test then fails.
+    #[test]
+    fn decode_limit_refusal_stays_too_large_and_is_not_a_pruned_answer() {
+        let mapped = SuiGrpcClient::rpc_status_err(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 140000000 bytes, \
+             the limit is: 134217728 bytes",
+        ));
+        assert!(matches!(mapped, TransportError::TooLarge(_)), "{mapped:?}");
+        assert!(!mapped.is_not_found_or_below_earliest_available());
+    }
+
+    /// The readers' check accepts `NotFound` and `BelowEarliestAvailable`
+    /// and nothing else.
+    ///
+    /// Fault: accept `Network`, `Encoding` or `TooLarge` in
+    /// `is_not_found_or_below_earliest_available`; this test then fails.
+    #[test]
+    fn only_not_found_and_below_earliest_available_are_pruned_answers() {
+        assert!(TransportError::NotFound("gone".into()).is_not_found_or_below_earliest_available());
+        assert!(
+            TransportError::BelowEarliestAvailable("pruned".into())
+                .is_not_found_or_below_earliest_available()
+        );
+        for error in [
+            TransportError::Network("refused".into()),
+            TransportError::Encoding("bad bytes".into()),
+            TransportError::TooLarge("too big".into()),
+        ] {
+            assert!(
+                !error.is_not_found_or_below_earliest_available(),
+                "{error:?} is not a pruned answer"
+            );
+        }
+    }
+
+    /// A status built the way Sui 1.85.2 builds `indexes_disabled()`
+    /// (`not_served_here` in sui-rpc-api's `reader.rs`), here under `code`:
+    /// the message, and as details a `google.rpc.Status` holding one
+    /// `ErrorInfo` whose reason is `NOT_SERVED_HERE` and whose `cause` is
+    /// `no_rpc_indexes`.
+    fn sui_not_served_here_status(code: tonic::Code) -> tonic::Status {
+        const MESSAGE: &str = "rpc indexes are disabled";
+        let error_info = ErrorInfo {
+            reason: proto::ErrorReason::NotServedHere.as_str_name().to_owned(),
+            domain: proto::ErrorReason::DOMAIN.to_owned(),
+            metadata: BTreeMap::from([("cause".to_owned(), "no_rpc_indexes".to_owned())]),
+        };
+        let details = RpcStatusDetails {
+            code: code.into(),
+            message: MESSAGE.to_owned(),
+            details: vec![
+                prost_types::Any::from_msg(&error_info).expect("an ErrorInfo always encodes"),
+            ],
+        };
+        let encoded = prost_types::Any::from_msg(&details)
+            .expect("a google.rpc.Status always encodes")
+            .value;
+        tonic::Status::with_details(code, MESSAGE, encoded.into())
+    }
+
+    /// A Sui 1.85.1 fullnode without RPC indexes answers a past epoch's
+    /// record with `Unimplemented` and `NOT_SERVED_HERE`. The epoch-record
+    /// read returns `NotFound` for it, as Sui 1.83 answered, so the committee
+    /// ratchet takes its archive path.
+    ///
+    /// Fault: read the epoch record through `gated` (`rpc_status_err`)
+    /// again; the answer then comes back as `Network` and this test fails.
+    #[tokio::test]
+    async fn the_epoch_record_read_returns_not_found_for_a_past_epoch_not_served_here() {
+        let mut ledger = mock_ledger();
+        ledger.epoch_refusal = Some(|| sui_not_served_here_status(tonic::Code::Unimplemented));
+        let client = serve(Arc::new(ledger)).await;
+        match client.last_checkpoint_of_epoch(3).await {
+            Err(TransportError::NotFound(message)) => {
+                assert_eq!(message, "rpc indexes are disabled")
+            }
+            other => panic!("a past epoch not served here must read as NotFound, got {other:?}"),
+        }
+    }
+
+    /// A served ledger that refuses a checkpoint read with Sui's
+    /// below-earliest-available status: the client returns
+    /// `BelowEarliestAvailable` with Sui's message, so the status details
+    /// survive the wire.
+    ///
+    /// Fault: drop the `is_below_earliest_available` arm from
+    /// `rpc_status_err`; the answer then comes back as `Network` and this
+    /// test fails.
+    #[tokio::test]
+    async fn a_served_below_earliest_available_checkpoint_answer_reaches_the_client_as_its_variant()
+    {
+        let mut ledger = mock_ledger();
+        ledger.checkpoint_refusal = Some(|| {
+            sui_status_with_error_info(
+                tonic::Code::OutOfRange,
+                proto::ErrorReason::BelowEarliestAvailable.as_str_name(),
+            )
+        });
+        let client = serve(Arc::new(ledger)).await;
+        match client.get_full_checkpoint(1).await {
+            Err(TransportError::BelowEarliestAvailable(message)) => {
+                assert_eq!(message, BELOW_EARLIEST_AVAILABLE_MESSAGE)
+            }
+            other => panic!("expected BelowEarliestAvailable, got {other:?}"),
+        }
+    }
+
+    /// A plain `Unimplemented`, with no `NOT_SERVED_HERE` detail, stays
+    /// `Network` on the epoch-record read: only Sui's reasoned answer is an
+    /// absence.
+    ///
+    /// Fault: decide on the code alone in `is_not_served_here`; this answer
+    /// then comes back as `NotFound` and this test fails.
+    #[tokio::test]
+    async fn the_epoch_record_read_keeps_a_plain_unimplemented_as_network() {
+        let mut ledger = mock_ledger();
+        ledger.epoch_refusal = Some(|| tonic::Status::unimplemented("method not found"));
+        let client = serve(Arc::new(ledger)).await;
+        match client.last_checkpoint_of_epoch(3).await {
+            Err(TransportError::Network(_)) => {}
+            other => panic!("a plain Unimplemented must stay Network, got {other:?}"),
+        }
+    }
+
+    /// The `NOT_SERVED_HERE` detail under another code keeps that code's
+    /// mapping on the epoch-record read: `Internal` stays `Network` and
+    /// `NotFound` stays `NotFound`. Every other read maps Sui's
+    /// `NOT_SERVED_HERE` answer as before, to `Network`.
+    ///
+    /// Fault: drop the `Unimplemented` check from `is_not_served_here`, or
+    /// move the mapping into `rpc_status_err`; one of these then maps
+    /// differently and this test fails.
+    #[test]
+    fn not_served_here_under_another_code_or_on_another_read_keeps_its_mapping() {
+        match SuiGrpcClient::epoch_record_status_err(sui_not_served_here_status(
+            tonic::Code::Internal,
+        )) {
+            TransportError::Network(_) => {}
+            other => panic!("Internal must stay Network, got {other:?}"),
+        }
+        match SuiGrpcClient::epoch_record_status_err(sui_not_served_here_status(
+            tonic::Code::NotFound,
+        )) {
+            TransportError::NotFound(_) => {}
+            other => panic!("NotFound must stay NotFound, got {other:?}"),
+        }
+        match SuiGrpcClient::rpc_status_err(sui_not_served_here_status(tonic::Code::Unimplemented))
+        {
+            TransportError::Network(_) => {}
+            other => panic!("another read must keep NOT_SERVED_HERE as Network, got {other:?}"),
+        }
+    }
+
     fn summary_counting(
         sequence_number: CheckpointSequenceNumber,
         network_total_transactions: u64,
@@ -2062,6 +2423,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), PART_READ_ATTEMPTS);
     }
 
+    /// A part read that fails as `BelowEarliestAvailable` is retried exactly
+    /// as a `Network` failure is, and its later success is returned. One
+    /// that keeps failing stops at the cap with the same error.
+    ///
+    /// Fault: drop `BelowEarliestAvailable` from `retry_part_read`'s retry
+    /// arm; the first failure is then returned at once and this test fails.
+    #[tokio::test]
+    async fn a_part_read_is_retried_on_below_earliest_available_as_on_network() {
+        let calls = AtomicU32::new(0);
+        let read = || {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call < 2 {
+                    Err(TransportError::BelowEarliestAvailable("pruned".into()))
+                } else {
+                    Ok(call)
+                }
+            }
+        };
+        assert_eq!(
+            retry_part_read(Duration::ZERO, PART_READ_DEADLINE, read)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let calls = AtomicU32::new(0);
+        let read = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(TransportError::BelowEarliestAvailable("pruned".into())) }
+        };
+        assert!(matches!(
+            retry_part_read(Duration::ZERO, PART_READ_DEADLINE, read).await,
+            Err(TransportError::BelowEarliestAvailable(_))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), PART_READ_ATTEMPTS);
+    }
+
     /// An in-process Sui ledger service holding one checkpoint, its previous
     /// checkpoint's summary, and per-transaction effects. It records the read
     /// mask of every call and the order in which effects reads finish.
@@ -2077,6 +2477,10 @@ mod tests {
         refused_once: Option<TransactionDigest>,
         /// Answer a checkpoint read of any sequence number with checkpoint 1.
         answers_every_sequence: bool,
+        /// The status every epoch read fails with.
+        epoch_refusal: Option<fn() -> tonic::Status>,
+        /// The status every checkpoint read fails with.
+        checkpoint_refusal: Option<fn() -> tonic::Status>,
         reads: Mutex<HashMap<TransactionDigest, u32>>,
         masks: Mutex<Vec<(String, Vec<String>)>>,
         finished: Mutex<Vec<TransactionDigest>>,
@@ -2103,10 +2507,23 @@ mod tests {
 
     #[async_trait]
     impl LedgerService for MockLedger {
+        async fn get_epoch(
+            &self,
+            _request: tonic::Request<proto::GetEpochRequest>,
+        ) -> Result<tonic::Response<proto::GetEpochResponse>, tonic::Status> {
+            Err(self
+                .epoch_refusal
+                .map(|refusal| refusal())
+                .unwrap_or_else(|| tonic::Status::unimplemented("no epoch answer set")))
+        }
+
         async fn get_checkpoint(
             &self,
             request: tonic::Request<proto::GetCheckpointRequest>,
         ) -> Result<tonic::Response<proto::GetCheckpointResponse>, tonic::Status> {
+            if let Some(refusal) = self.checkpoint_refusal {
+                return Err(refusal());
+            }
             let request = request.into_inner();
             match request.checkpoint_id {
                 Some(CheckpointId::SequenceNumber(seq))
@@ -2244,6 +2661,8 @@ mod tests {
             delays: HashMap::new(),
             refused_once: None,
             answers_every_sequence: false,
+            epoch_refusal: None,
+            checkpoint_refusal: None,
             reads: Mutex::new(HashMap::new()),
             masks: Mutex::new(Vec::new()),
             finished: Mutex::new(Vec::new()),

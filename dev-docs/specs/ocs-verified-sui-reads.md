@@ -344,12 +344,25 @@ A pruned epoch boundary — the source answers `NotFound` for either the
 **epoch record** (`last_checkpoint_of_epoch(head)`, "Epoch N not found": a
 pruned fullnode, or `sui-state-direct` which serves current state + a change
 stream only) or the end-of-epoch **checkpoint** itself — routes to one shared
-fallback chain. The gRPC client maps the epoch-record "not found" status to
+fallback chain. For the checkpoint, Sui 1.85.1 and later answer a pruned one
+with `OutOfRange` and an `ErrorInfo` whose reason is
+`BELOW_EARLIEST_AVAILABLE`. The gRPC client maps that answer to
+`TransportError::BelowEarliestAvailable`, and the ratchet accepts it as
+`NotFound` too (`TransportError::is_not_found_or_below_earliest_available`).
+A relay sends that answer to a `sui-state-mirrored` node as `NotFound`. When
+every reached peer runs this code and answers so, the mirrored node receives
+`NotFound` and takes the same fallbacks as for `NotFound`. If any reached peer
+answers `Internal` instead, the mirrored node still receives `Network`.
+The gRPC client maps the epoch-record "not found" status to
 `TransportError::NotFound` for exactly this reason: it used to collapse into
 a retryable `Network` error, which made a boot against a history-less source
 spin forever in a 30-second retry loop with no health signal (the 2026-07
 testnet incident: three validators restarted on `sui_state_direct` and their
-entire MPC stacks sat dead behind `MissingCommittee` retries). The chain:
+entire MPC stacks sat dead behind `MissingCommittee` retries). For the
+same reason the epoch-record read, and no other read, maps Sui's answer for a
+past epoch on a fullnode without RPC indexes to `NotFound`: from Sui 1.85.1
+that answer is `Unimplemented` with an `ErrorInfo` whose reason is
+`NOT_SERVED_HERE`, where earlier versions answered `NotFound`. The chain:
 the ratchet first tries the resolved **Sui checkpoint archive** — an explicit
 `sui_checkpoint_archive` config wins verbatim; with none configured, mainnet
 and testnet default to the network's public checkpoint store
@@ -632,8 +645,10 @@ dropping entries are layered:
   transient (this silently hid `session_events` entries of sessions
   re-pulled across epoch boundaries and pinned epoch closes). The direct
   proof provider shares the durable verified-state snapshot cache populated
-  by the checkpoint pusher. If rebuilding a proof returns `NotFound`, it may
-  reuse a cached `(object, proof, summary)` only after fetching the current
+  by the checkpoint pusher. If rebuilding a proof returns `NotFound`, or the
+  `BelowEarliestAvailable` that the gRPC client makes of Sui 1.85.1's
+  `OutOfRange` answer for pruned data (reason `BELOW_EARLIEST_AVAILABLE`), it
+  may reuse a cached `(object, proof, summary)` only after fetching the current
   object from Sui and requiring its complete object reference (id, version,
   digest) to equal the cached object reference. That makes a stale snapshot
   unusable while allowing both the local direct reader and remote mirrored
@@ -662,7 +677,11 @@ dropping entries are layered:
   covers: those the pusher recorded as lost, and the operator's list (see
   *Archive backfill* under the cache fast path).
 - **Per-entry failure isolation**: the producer proves each listed child
-  separately. `NotFound` skips that child (above); so does an `Encoding`
+  separately. `NotFound` skips that child (above), as does
+  `BelowEarliestAvailable`, the gRPC client's mapping of Sui 1.85.1's
+  `OutOfRange` answer for a pruned defining checkpoint (reason
+  `BELOW_EARLIEST_AVAILABLE`; every `Network` error still fails the page);
+  so does an `Encoding`
   failure — something about that one child cannot be decoded or built,
   typically a defining checkpoint holding a transaction this binary cannot
   decode — counted by
@@ -1584,7 +1603,9 @@ snapshots keeps them; a peer on an older binary (v1.4.x does not pin them)
 only while its cache still holds the snapshot.
 
 - **When.** One trigger: the direct reader's `NotFound` arm on a
-  single-object read — `verified_object` (which the bag walk also uses for the
+  single-object read (the arm also takes `BelowEarliestAvailable`, the gRPC
+  client's mapping of Sui 1.85.1's `OutOfRange` answer for pruned data, which
+  the provider passes on unchanged) — `verified_object` (which the bag walk also uses for the
   children it could not prove) and the singleton anchor reads. Batch reads and
   relay requests this node serves never fall back. The provider answers
   `NotFound` when the fullnode pruned the defining checkpoint and

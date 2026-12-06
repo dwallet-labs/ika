@@ -36,6 +36,7 @@ sui-config.workspace = true
 sui-storage.workspace = true
 object_store.workspace = true
 
+prost.workspace = true
 prost-types.workspace = true
 sui-crypto.workspace = true
 sui-rpc = { workspace = true, features = ["faucet"] }

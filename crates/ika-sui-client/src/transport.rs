@@ -113,6 +113,32 @@ pub enum TransportError {
     /// The data exists upstream, but this read cannot receive it whole.
     #[error("response too large: {0}")]
     TooLarge(String),
+    /// A Sui fullnode answered that the requested data is below the lowest
+    /// checkpoint it still serves: the fullnode pruned it. Sui 1.85.1 and
+    /// later answer this with the gRPC code `OutOfRange` and an `ErrorInfo`
+    /// detail whose reason is `BELOW_EARLIEST_AVAILABLE`. Sui 1.83 answered
+    /// the same read with `NotFound`.
+    ///
+    /// Every caller treats this exactly as `Network`, with three exceptions.
+    /// A reader that has its own fallback for pruned data asks
+    /// [`TransportError::is_not_found_or_below_earliest_available`]. The
+    /// mirror relay server sends it to a mirrored node as `NotFound`. The
+    /// proof-build failure metric counts it under "not_found".
+    #[error("below earliest available: {0}")]
+    BelowEarliestAvailable(String),
+}
+
+impl TransportError {
+    /// Whether this error says the source does not have the data: it is
+    /// absent (`NotFound`), or the fullnode pruned it
+    /// (`BelowEarliestAvailable`).
+    ///
+    /// Only a reader with a fallback for pruned data asks this. tonic's own
+    /// refusal of a response over the decode limit is `TooLarge`, which this
+    /// never accepts.
+    pub fn is_not_found_or_below_earliest_available(&self) -> bool {
+        matches!(self, Self::NotFound(_) | Self::BelowEarliestAvailable(_))
+    }
 }
 
 /// The latest written state of each object of a checkpoint, as Sui's

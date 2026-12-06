@@ -314,9 +314,16 @@ where
     found
 }
 
+/// The status a relay sends for its own transport error. Sui's
+/// below-earliest-available answer means the data is pruned, the same
+/// answer Sui 1.83 gave as `NotFound`, so it goes out as `NotFound`. The
+/// message is kept: a `NotFound` without the message header is how the
+/// client recognises a peer that does not run this service.
 fn map_err(e: TransportError) -> Status {
     match e {
-        TransportError::NotFound(s) => Status::new_with_message(StatusCode::NotFound, s),
+        TransportError::NotFound(s) | TransportError::BelowEarliestAvailable(s) => {
+            Status::new_with_message(StatusCode::NotFound, s)
+        }
         TransportError::Network(s) => Status::internal(s),
         TransportError::Encoding(s) => Status::internal(s),
         TransportError::TooLarge(s) => Status::internal(s),
