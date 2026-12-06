@@ -1194,9 +1194,17 @@ mod tests {
     /// node receives `Network`: across the relay, `NotFound` still needs every
     /// reached peer to agree.
     ///
-    /// Fault: make `map_err` send `BelowEarliestAvailable` as `Internal`
-    /// again; in (a) the mirrored node then receives `Network` and this test
-    /// fails.
+    /// Part (a) also shows the message survives the wire: a `NotFound`
+    /// without it would be skipped as a peer that does not run the service,
+    /// and the mirrored node would receive `Network`, not `NotFound`.
+    ///
+    /// Faults:
+    /// - `map_err` sends `BelowEarliestAvailable` as `Internal` again; the
+    ///   check on `map_err`'s own status fails first.
+    /// - `map_err` sends it as `NotFound` without the message; (a) then
+    ///   receives `Network` and fails.
+    /// - `map_err` sends `Network` as `NotFound`; (b) then receives
+    ///   `NotFound` and fails.
     #[tokio::test]
     async fn a_relayed_below_earliest_available_answer_reaches_a_mirrored_node_as_not_found() {
         let pruned = || {
@@ -1206,10 +1214,6 @@ mod tests {
         };
         let relayed = crate::sui_state_mirror::map_err(pruned());
         assert_eq!(relayed.status(), StatusCode::NotFound);
-        assert!(
-            !is_service_unimplemented(&relayed),
-            "the relayed NotFound must carry its message, or it reads as a route miss"
-        );
 
         let pruned_relay = build_network(|router| {
             router.add_rpc_service(SuiStateMirrorServer::new(StubMirror {
