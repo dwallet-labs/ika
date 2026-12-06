@@ -18,7 +18,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sui_types::messages_checkpoint::CheckpointSequenceNumber;
+use sui_light_client::proof::committee::extract_new_committee_info;
+use sui_types::messages_checkpoint::{CertifiedCheckpointSummary, CheckpointSequenceNumber};
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
@@ -26,7 +27,7 @@ use ika_sui_client::archive::CheckpointArchive;
 use ika_sui_client::transport::{SuiTransport, TransportError};
 
 use crate::sui_connector::committee_store::{
-    CommitteeStore, CommitteeTransition, CommitteeTransitionError,
+    CommitteeStore, CommitteeTransition, CommitteeTransitionError, SummaryVerifyError,
 };
 use crate::sui_connector::ocs_metrics::OcsMetrics;
 
@@ -56,6 +57,14 @@ pub enum OcsError {
     )]
     RatchetEpochMismatch { requested: u64, returned: u64 },
     #[error(
+        "checkpoint {seq} is BLS-verified but commits to a committee for epoch {epoch} that \
+         differs from the one already installed for that epoch; refusing it"
+    )]
+    ConflictingCommittee {
+        epoch: u64,
+        seq: CheckpointSequenceNumber,
+    },
+    #[error(
         "the checkpoint archive could not be consulted for epoch {epoch}: {reason}. The epoch \
          record is pruned upstream, so whether the proof chain can still be rebuilt is UNKNOWN \
          until the archive answers — this is not a verdict that the chain is broken. \
@@ -81,7 +90,9 @@ impl OcsError {
     /// retry cannot heal — a pruned/broken proof chain (`ProofChainBroken`), a
     /// checkpoint that fails BLS verification (`BadCheckpointSig`) or isn't
     /// end-of-epoch (`NotEndOfEpoch`), a committee installed at the wrong epoch
-    /// (`RatchetEpochMismatch`), or a missing local committee
+    /// (`RatchetEpochMismatch`), a signed committee that differs from the one
+    /// already installed for its epoch (`ConflictingCommittee`), or a missing
+    /// local committee
     /// (`MissingCommittee`/`Ika`) — and needs the operator to act (typically
     /// re-anchor). A caller that loops on the ratchet (the peer-only boot
     /// ratchet) MUST stop and surface a fatal error on a non-retryable result
@@ -103,6 +114,7 @@ impl OcsError {
             OcsError::NotEndOfEpoch(_) => "not_end_of_epoch",
             OcsError::ProofChainBroken { .. } => "proof_chain_broken",
             OcsError::RatchetEpochMismatch { .. } => "epoch_mismatch",
+            OcsError::ConflictingCommittee { .. } => "conflicting_committee",
             OcsError::Ika(_) => "store",
         }
     }
@@ -137,6 +149,83 @@ fn installed_epoch(
     }
 }
 
+/// [`installed_epoch`] for the ratchet's own installs. The ratchet reads the
+/// head, then fetches the boundary checkpoint, then installs; the other
+/// installers (the committee follower, the checkpoint pusher, the changeset
+/// receiver) do not take the ratchet's lock, so one of them can install the
+/// same transition in between. The store then answers `NotNextTransition`,
+/// which on its own would read as the determinate `NotEndOfEpoch`.
+/// `read_head` is the head the ratchet read for this step.
+fn ratchet_installed_epoch(
+    committees: &CommitteeStore,
+    read_head: u64,
+    summary: &CertifiedCheckpointSummary,
+    result: Result<CommitteeTransition, CommitteeTransitionError>,
+    seq: CheckpointSequenceNumber,
+) -> Result<u64, OcsError> {
+    match result {
+        Ok(CommitteeTransition::NotNextTransition) => {
+            already_installed_epoch(committees, read_head, summary, seq)
+        }
+        result => installed_epoch(result, seq),
+    }
+}
+
+/// Success only when `summary` is the end-of-epoch checkpoint of `read_head`,
+/// the epoch whose transition the ratchet asked for, the store's head has
+/// since passed `read_head`, the checkpoint verifies against `read_head`'s
+/// committee, and the committee it commits to equals the one installed for
+/// the next epoch. A checkpoint of another epoch, one that is not
+/// end-of-epoch, or a head that has not moved stays `NotEndOfEpoch`, so a
+/// source serving a wrong or stale checkpoint is still refused; a failed
+/// signature stays `BadCheckpointSig`; a different committee is
+/// `ConflictingCommittee`.
+///
+/// Every condition is stable once true, so a store that advances again
+/// during this check cannot change the answer: the head only grows
+/// (`install_next` keeps it monotonic), and a committee is installed for an
+/// epoch only while the head is the epoch before it, so the installed
+/// committee for an epoch the head has passed never changes.
+fn already_installed_epoch(
+    committees: &CommitteeStore,
+    read_head: u64,
+    summary: &CertifiedCheckpointSummary,
+    seq: CheckpointSequenceNumber,
+) -> Result<u64, OcsError> {
+    let epoch = summary.epoch();
+    if summary.end_of_epoch_data.is_none()
+        || epoch != read_head
+        || committees.head_epoch() <= read_head
+    {
+        return Err(OcsError::NotEndOfEpoch(seq));
+    }
+    committees
+        .verify_summary(summary.clone())
+        .map_err(|e| match e {
+            SummaryVerifyError::MissingCommittee(epoch) => OcsError::MissingCommittee(epoch),
+            SummaryVerifyError::BadSignature { error, .. } => {
+                OcsError::BadCheckpointSig(seq, error)
+            }
+        })?;
+    let next_epoch = epoch + 1;
+    let committee = extract_new_committee_info(summary)
+        .map_err(|e| OcsError::BadCheckpointSig(seq, e.to_string()))?;
+    let installed = committees
+        .committee(next_epoch)
+        .ok_or(OcsError::MissingCommittee(next_epoch))?;
+    if committee != installed {
+        return Err(OcsError::ConflictingCommittee {
+            epoch: next_epoch,
+            seq,
+        });
+    }
+    info!(
+        epoch = next_epoch,
+        seq, "Sui committee was already installed by another installer; same committee"
+    );
+    Ok(next_epoch)
+}
+
 pub struct OcsVerifyingClient {
     transport: Arc<dyn SuiTransport>,
     committees: Arc<CommitteeStore>,
@@ -154,11 +243,11 @@ pub struct OcsVerifyingClient {
     /// against the running committee); later ratchets skip it and rely on the
     /// transport plus the per-seq archive fallback.
     backfill_attempted: AtomicBool,
-    /// Coalesces concurrent ratchet calls to one: the periodic ratchet, the
-    /// boot ratchet, and the reactive (`missing_committee`) push ratchet all
-    /// share this. A caller that finds a ratchet already in flight returns
-    /// `Ok` and lets the in-flight one advance the head (the push handler then
-    /// re-`verify()`s against the possibly-advanced store).
+    /// Coalesces concurrent ratchet calls to one: the periodic ratchet and the
+    /// boot ratchet share this. A caller that finds a ratchet already in
+    /// flight returns `Ok` and lets the in-flight one advance the head. The
+    /// other installers do not take it; [`ratchet_installed_epoch`] handles a
+    /// transition one of them installs first.
     ratchet_lock: Mutex<()>,
 }
 
@@ -347,7 +436,10 @@ impl OcsVerifyingClient {
             // (`CommitteeStore::install_next_from_checkpoint`). `data` is the
             // end-of-epoch checkpoint of `head`, so this installs
             // `committee[head + 1]`.
-            let epoch = installed_epoch(
+            let epoch = ratchet_installed_epoch(
+                &self.committees,
+                head,
+                &data.checkpoint_summary,
                 self.committees.install_next_from_checkpoint(&data),
                 last_seq,
             )?;
@@ -405,7 +497,10 @@ impl OcsVerifyingClient {
             match seq {
                 Some(seq) => match archive.fetch_checkpoint(seq).await {
                     Ok((summary, _contents)) => {
-                        let epoch = installed_epoch(
+                        let epoch = ratchet_installed_epoch(
+                            &self.committees,
+                            head,
+                            &summary,
                             self.committees.install_next_from_summary(&summary),
                             seq,
                         )?;
@@ -507,6 +602,17 @@ mod tests {
         keys: &[AuthorityKeyPair],
         seq: CheckpointSequenceNumber,
     ) -> CheckpointData {
+        end_of_epoch_checkpoint_committing_to(committee, keys, seq, committee)
+    }
+
+    /// [`end_of_epoch_checkpoint`] committing to `next`'s members instead of
+    /// the signers' own.
+    fn end_of_epoch_checkpoint_committing_to(
+        committee: &Committee,
+        keys: &[AuthorityKeyPair],
+        seq: CheckpointSequenceNumber,
+        next: &Committee,
+    ) -> CheckpointData {
         let contents = CheckpointContents::new_with_digests_only_for_tests(vec![]);
         let summary = CheckpointSummary {
             epoch: committee.epoch(),
@@ -518,7 +624,7 @@ mod tests {
             timestamp_ms: 0,
             checkpoint_commitments: vec![],
             end_of_epoch_data: Some(EndOfEpochData {
-                next_epoch_committee: committee.voting_rights.clone(),
+                next_epoch_committee: next.voting_rights.clone(),
                 next_epoch_protocol_version: ProtocolVersion::MIN,
                 epoch_commitments: vec![],
             }),
@@ -581,6 +687,10 @@ mod tests {
         /// call counter below is how tests prove it.
         committees: HashMap<u64, Committee>,
         get_committee_calls: StdMutex<Vec<Option<u64>>>,
+        /// Installed into the store by `get_full_checkpoint` before it
+        /// answers: another installer winning the transition while the
+        /// ratchet waits on the fetch.
+        install_first: Option<(Arc<CommitteeStore>, CertifiedCheckpointSummary)>,
     }
 
     impl RatchetMock {
@@ -591,6 +701,7 @@ mod tests {
                 full_checkpoints: HashMap::new(),
                 committees: HashMap::new(),
                 get_committee_calls: StdMutex::new(Vec::new()),
+                install_first: None,
             }
         }
         fn get_committee_call_count(&self) -> usize {
@@ -617,6 +728,9 @@ mod tests {
             &self,
             seq: CheckpointSequenceNumber,
         ) -> Result<CheckpointData, TransportError> {
+            if let Some((store, summary)) = &self.install_first {
+                store.install_next_from_summary(summary).unwrap();
+            }
             match self.full_checkpoints.get(&seq) {
                 Some(FullCheckpointOutcome::Data(d)) => Ok((**d).clone()),
                 Some(FullCheckpointOutcome::NotFound) => {
@@ -1045,6 +1159,108 @@ mod tests {
         assert_eq!(store.head_epoch(), 2, "head stays at 2 on the mismatch");
     }
 
+    // The race between the ratchet and another installer: the ratchet reads
+    // head 0 and target 1, and while it fetches epoch 0's end-of-epoch
+    // checkpoint the other installer installs committee[1] from the same
+    // checkpoint. The ratchet's own install then finds the transition done.
+    // That is success, not the determinate NotEndOfEpoch.
+    #[tokio::test]
+    async fn ratchet_continues_when_another_installer_installed_the_same_committee() {
+        let (committee0, keys) = Committee::new_simple_test_committee();
+        let (_dir, store) = store_with_genesis(committee0.clone());
+        let eoe0 = end_of_epoch_checkpoint(&committee0, &keys, 0);
+        let mut mock = RatchetMock::new(1);
+        mock.install_first = Some((store.clone(), eoe0.checkpoint_summary.clone()));
+        mock.full_checkpoints
+            .insert(0, FullCheckpointOutcome::Data(Box::new(eoe0)));
+        let metrics = OcsMetrics::new_for_testing();
+        let client = OcsVerifyingClient::new(Arc::new(mock), store.clone(), metrics.clone());
+
+        client.ratchet_to_current_epoch().await.unwrap();
+        assert_eq!(store.head_epoch(), 1);
+        assert_eq!(metrics.ratchet_stalled.get(), 0, "no stall on a lost race");
+    }
+
+    // The same order, with a checkpoint that must not pass as "already
+    // installed": one committing to a different committee for epoch 1, and
+    // one whose signature does not verify against committee[0]. Each keeps a
+    // hard error that names what is wrong.
+    #[tokio::test]
+    async fn ratchet_rejects_a_different_or_unsigned_transition_after_another_install() {
+        let (committee0, keys) = Committee::new_simple_test_committee();
+        let (other_committee, other_keys) = Committee::new_simple_test_committee_of_size(5);
+        let installed = end_of_epoch_checkpoint(&committee0, &keys, 0).checkpoint_summary;
+
+        let different =
+            end_of_epoch_checkpoint_committing_to(&committee0, &keys, 0, &other_committee);
+        let unsigned = end_of_epoch_checkpoint(&other_committee, &other_keys, 0);
+        let cases = [
+            (different, "different committee", true),
+            (unsigned, "signature by another committee", false),
+        ];
+        for (served, case, conflicting) in cases {
+            let (_dir, store) = store_with_genesis(committee0.clone());
+            let mut mock = RatchetMock::new(1);
+            mock.install_first = Some((store.clone(), installed.clone()));
+            mock.full_checkpoints
+                .insert(0, FullCheckpointOutcome::Data(Box::new(served)));
+            let metrics = OcsMetrics::new_for_testing();
+            let client = OcsVerifyingClient::new(Arc::new(mock), store.clone(), metrics.clone());
+
+            let err = client.ratchet_to_current_epoch().await.unwrap_err();
+            let expected = if conflicting {
+                matches!(err, OcsError::ConflictingCommittee { epoch: 1, seq: 0 })
+            } else {
+                matches!(err, OcsError::BadCheckpointSig(0, _))
+            };
+            assert!(expected, "{case}: got {err:?}");
+            assert!(!err.is_retryable(), "{case}");
+            assert_eq!(metrics.ratchet_stalled.get(), 1, "{case}");
+            assert_eq!(
+                store.committee(1),
+                extract_new_committee_info(&installed).ok(),
+                "{case}: the installed committee stays"
+            );
+        }
+    }
+
+    // A source that serves an older epoch's genuine end-of-epoch checkpoint at
+    // the head's boundary while another installer moves the head. Its
+    // committee is one already installed, but it is not the transition the
+    // ratchet asked for, so it stays the wrong-sequence finding NotEndOfEpoch
+    // instead of passing silently as the other installer's progress.
+    #[tokio::test]
+    async fn ratchet_rejects_a_stale_transition_after_another_install() {
+        let (committee0, keys) = Committee::new_simple_test_committee();
+        let committee1 = committee_at_epoch(&committee0, &keys, 1);
+        let committee2 = committee_at_epoch(&committee0, &keys, 2);
+        let (_dir, store) = store_with_genesis(committee0.clone());
+        let eoe0 = end_of_epoch_checkpoint(&committee0, &keys, 0);
+        let eoe1 = end_of_epoch_checkpoint(&committee1, &keys, 1);
+        let eoe2 = end_of_epoch_checkpoint(&committee2, &keys, 2);
+        store
+            .install_next_from_summary(&eoe0.checkpoint_summary)
+            .unwrap();
+        store
+            .install_next_from_summary(&eoe1.checkpoint_summary)
+            .unwrap();
+        assert_eq!(store.head_epoch(), 2);
+        let mut mock = RatchetMock::new(3);
+        mock.install_first = Some((store.clone(), eoe2.checkpoint_summary));
+        mock.full_checkpoints
+            .insert(2, FullCheckpointOutcome::Data(Box::new(eoe1)));
+        let client =
+            OcsVerifyingClient::new(Arc::new(mock), store.clone(), OcsMetrics::new_for_testing());
+
+        let err = client.ratchet_to_current_epoch().await.unwrap_err();
+        assert!(matches!(err, OcsError::NotEndOfEpoch(2)), "got {err:?}");
+        assert_eq!(
+            store.head_epoch(),
+            3,
+            "the other installer's install stands"
+        );
+    }
+
     // The peer-only boot ratchet loops on this classification: only transport
     // failures are retried, every determinate (proof/committee) failure must be
     // fatal so boot fails fast instead of spinning forever.
@@ -1067,6 +1283,7 @@ mod tests {
             .is_retryable()
         );
         assert!(!OcsError::NotEndOfEpoch(42).is_retryable());
+        assert!(!OcsError::ConflictingCommittee { epoch: 3, seq: 42 }.is_retryable());
         assert!(!OcsError::BadCheckpointSig(42, "bad bls".into()).is_retryable());
         assert!(!OcsError::MissingCommittee(3).is_retryable());
         assert!(!OcsError::Ika("store write failed".into()).is_retryable());
