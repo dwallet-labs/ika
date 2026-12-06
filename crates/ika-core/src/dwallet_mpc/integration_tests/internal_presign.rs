@@ -1861,9 +1861,11 @@ async fn test_mid_epoch_restart_resumes_internal_presign_ordinals_from_pool_high
                 "the restarted validator's ordinal counter must resume past the persisted \
                  high-water {high_water}, got {restarted_next}"
             );
-            for peer_index in 1..test_state.dwallet_mpc_services.len() {
+            for (peer_index, peer_service) in
+                test_state.dwallet_mpc_services.iter().enumerate().skip(1)
+            {
                 assert_eq!(
-                    test_state.dwallet_mpc_services[peer_index]
+                    peer_service
                         .dwallet_mpc_manager()
                         .next_internal_presign_sequence_number
                         .get(&counter_key)
@@ -1910,8 +1912,8 @@ async fn test_mid_epoch_restart_resumes_internal_presign_ordinals_from_pool_high
     // Identifier uniformity: every ordinal the restarted validator minted is
     // bound to the SAME identifier on every live peer — the committee-wide
     // invariant a from-1 restart breaks.
-    for peer_index in 1..test_state.dwallet_mpc_services.len() {
-        let peer_manager = test_state.dwallet_mpc_services[peer_index].dwallet_mpc_manager();
+    for (peer_index, peer_service) in test_state.dwallet_mpc_services.iter().enumerate().skip(1) {
+        let peer_manager = peer_service.dwallet_mpc_manager();
         for &ordinal in &minted {
             let session_identifier = internal_presign_identifier_at(
                 epoch_id,

@@ -223,10 +223,10 @@ The proxy provides structured logging with:
 ### Docker Deployment
 
 ```dockerfile
-FROM rust:1.99-trixie AS builder
+FROM rust:1.100-trixie AS builder
 
 # Install the exact patch release even when the official image tag lags behind.
-ENV RUST_VERSION=1.99.1
+ENV RUST_VERSION=1.100.1
 RUN rustup toolchain install "${RUST_VERSION}" --profile minimal && rustup default "${RUST_VERSION}"
 WORKDIR /app
 COPY . .
