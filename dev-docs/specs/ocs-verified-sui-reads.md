@@ -344,7 +344,14 @@ A pruned epoch boundary — the source answers `NotFound` for either the
 **epoch record** (`last_checkpoint_of_epoch(head)`, "Epoch N not found": a
 pruned fullnode, or `sui-state-direct` which serves current state + a change
 stream only) or the end-of-epoch **checkpoint** itself — routes to one shared
-fallback chain. The gRPC client maps the epoch-record "not found" status to
+fallback chain. For the checkpoint, Sui 1.85.1 and later answer a pruned one
+with `OutOfRange` and an `ErrorInfo` whose reason is
+`BELOW_EARLIEST_AVAILABLE`. The gRPC client maps that answer to
+`TransportError::BelowEarliestAvailable`, and the ratchet accepts it as
+`NotFound` too (`TransportError::is_not_found_or_below_earliest_available`).
+On a `sui-state-mirrored` node the relay delivers that answer as `Network`,
+which takes no fallback.
+The gRPC client maps the epoch-record "not found" status to
 `TransportError::NotFound` for exactly this reason: it used to collapse into
 a retryable `Network` error, which made a boot against a history-less source
 spin forever in a 30-second retry loop with no health signal (the 2026-07

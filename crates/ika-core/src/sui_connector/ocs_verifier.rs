@@ -242,7 +242,8 @@ impl OcsVerifyingClient {
     /// against the previous epoch's committee and installing the next one.
     ///
     /// Pruning behaviour: if `get_full_checkpoint(last_of_E)` returns
-    /// `NotFound` because the end-of-epoch checkpoint was pruned upstream, the
+    /// `NotFound`, or Sui 1.85.1's `BelowEarliestAvailable`, because the
+    /// end-of-epoch checkpoint was pruned upstream, the
     /// `E → E+1` transition can't be BLS-verified. The verified archive is
     /// tried next; if it also misses, this is a hard `ProofChainBroken` error
     /// (the operator must re-anchor against a source retaining the epoch).
@@ -327,9 +328,14 @@ impl OcsVerifyingClient {
                 }
                 Err(e) => return Err(e.into()),
             };
+            // Sui 1.85.1 and later answer a pruned end-of-epoch checkpoint
+            // with `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE`,
+            // which the gRPC client maps to `BelowEarliestAvailable`. It is
+            // the same answer as `NotFound`.
             let data = match self.transport.get_full_checkpoint(last_seq).await {
                 Ok(d) => d,
-                Err(TransportError::NotFound(reason)) => {
+                Err(error) if error.is_not_found_or_below_earliest_available() => {
+                    let reason = error.to_string();
                     self.pruned_boundary_fallback(head, target, Some(last_seq), &reason)
                         .await?;
                     continue;
@@ -552,6 +558,11 @@ mod tests {
         Data(Box<CheckpointData>),
         NotFound,
         Network,
+        /// Sui 1.85.1's answer for a pruned checkpoint, as the gRPC client
+        /// maps it.
+        BelowEarliestAvailable,
+        /// tonic's refusal of a response over the decode limit.
+        TooLarge,
     }
 
     /// Configurable transport for the committee ratchet. Records every
@@ -614,6 +625,18 @@ mod tests {
                 Some(FullCheckpointOutcome::Network) => {
                     Err(TransportError::Network(format!("relay down at {seq}")))
                 }
+                Some(FullCheckpointOutcome::BelowEarliestAvailable) => {
+                    Err(TransportError::BelowEarliestAvailable(
+                        "requested data below earliest available; lowest available checkpoint \
+                         is 251000000"
+                            .into(),
+                    ))
+                }
+                Some(FullCheckpointOutcome::TooLarge) => Err(TransportError::TooLarge(
+                    "Error, decoded message length too large: found 140000000 bytes, the limit \
+                     is: 134217728 bytes"
+                        .into(),
+                )),
                 None => Err(TransportError::NotFound(format!("no checkpoint {seq}"))),
             }
         }
@@ -880,6 +903,78 @@ mod tests {
             0,
             "the trusted-only path must never fetch a committee from the endpoint"
         );
+    }
+
+    /// Sui 1.85.1 and later answer a pruned end-of-epoch checkpoint with
+    /// `OutOfRange` and the reason `BELOW_EARLIEST_AVAILABLE`, which the gRPC
+    /// client maps to `BelowEarliestAvailable`. The ratchet treats it as
+    /// `NotFound`: the verified archive bridges the boundary and the head
+    /// advances.
+    ///
+    /// Fault: match only `TransportError::NotFound` on the end-of-epoch
+    /// checkpoint read again; the ratchet then returns a retryable transport
+    /// error, never asks the archive, and this test fails.
+    #[tokio::test]
+    async fn ratchet_takes_the_archive_fallback_on_sui_below_earliest_available_answer() {
+        let (committee, keys) = Committee::new_simple_test_committee();
+        let (_dir, store) = store_with_genesis(committee.clone());
+        // The mock maps epoch 0 to checkpoint 0, so the archive holds epoch
+        // 0's end-of-epoch checkpoint at sequence 0. Its first enumeration
+        // fails so the one-time cold bootstrap does not install the committee
+        // before the transport walk runs.
+        let end_of_epoch_zero = end_of_epoch_checkpoint(&committee, &keys, 0);
+        let archive: Arc<dyn CheckpointArchive> = Arc::new(MockArchive {
+            seqs: vec![0],
+            checkpoints: HashMap::from([(
+                0,
+                (
+                    end_of_epoch_zero.checkpoint_summary,
+                    end_of_epoch_zero.checkpoint_contents,
+                ),
+            )]),
+            fail_enumerations: StdMutex::new(1),
+        });
+
+        let mut mock = RatchetMock::new(1);
+        mock.full_checkpoints
+            .insert(0, FullCheckpointOutcome::BelowEarliestAvailable);
+        let mock = Arc::new(mock);
+        let client =
+            OcsVerifyingClient::new(mock.clone(), store.clone(), OcsMetrics::new_for_testing())
+                .with_archive(Some(archive));
+
+        client
+            .ratchet_to_current_epoch()
+            .await
+            .expect("the archive must bridge a boundary Sui answers BelowEarliestAvailable for");
+        assert_eq!(store.head_epoch(), 1, "the archive installed committee[1]");
+        assert_eq!(mock.get_committee_call_count(), 0);
+    }
+
+    /// tonic's decode-limit refusal of the end-of-epoch checkpoint stays a
+    /// retryable `TooLarge`: it is not a pruned boundary, so the archive
+    /// fallback and its terminal `ProofChainBroken` are not reached.
+    ///
+    /// Fault: accept `TooLarge` as pruned on the end-of-epoch checkpoint
+    /// read; the ratchet then ends in `ProofChainBroken` and this test fails.
+    #[tokio::test]
+    async fn ratchet_decode_limit_refusal_stays_too_large() {
+        let (committee, _keys) = Committee::new_simple_test_committee();
+        let (_dir, store) = store_with_genesis(committee);
+
+        let mut mock = RatchetMock::new(1);
+        mock.full_checkpoints
+            .insert(0, FullCheckpointOutcome::TooLarge);
+        let client =
+            OcsVerifyingClient::new(Arc::new(mock), store.clone(), OcsMetrics::new_for_testing());
+
+        let err = client.ratchet_to_current_epoch().await.unwrap_err();
+        assert!(
+            matches!(err, OcsError::Transport(TransportError::TooLarge(_))),
+            "the decode-limit refusal must stay TooLarge, got {err:?}"
+        );
+        assert!(err.is_retryable());
+        assert_eq!(store.head_epoch(), 0, "head must not advance");
     }
 
     /// Driving the ratchet from head E to target E+2 over correctly-chained,
