@@ -23,11 +23,9 @@ use futures::StreamExt;
 use futures::stream;
 use ika_config::node::{SuiGrpcHeaderValue, SuiGrpcHeaders};
 use move_core_types::language_storage::StructTag;
-use prost::Message as _;
 use prost_types::value::Kind as ProtoValueKind;
 use sui_rpc::Client as SuiRpcClient;
 use sui_rpc::client::{ExecuteAndWaitError, HeadersInterceptor};
-use sui_rpc::proto::google::rpc::{ErrorInfo, Status as RpcStatusDetails};
 use sui_rpc::proto::proto_to_timestamp_ms;
 use sui_rpc::proto::sui::rpc::v2 as proto;
 use sui_sdk_types::{
@@ -961,19 +959,8 @@ impl SuiGrpcClient {
     /// is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`. Any
     /// detail that fails to decode counts as absent.
     fn is_below_earliest_available(status: &tonic::Status) -> bool {
-        if status.code() != tonic::Code::OutOfRange {
-            return false;
-        }
-        let Ok(details) = RpcStatusDetails::decode(status.details()) else {
-            return false;
-        };
-        details
-            .details
-            .iter()
-            .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
-            .any(|error_info| {
-                error_info.reason == proto::ErrorReason::BelowEarliestAvailable.as_str_name()
-            })
+        status.code() == tonic::Code::OutOfRange
+            && status_details::has_below_earliest_available(status.details())
     }
 
     /// Whether `status` is tonic's own refusal of a response larger than the
@@ -1701,6 +1688,32 @@ impl SuiWriter for SuiGrpcClient {
     }
 }
 
+/// Decoding of the `google.rpc.Status` that Sui puts in a gRPC status's
+/// details. It is a module of its own so that `prost::Message`, which the
+/// decode needs, is in scope only here: elsewhere in this file its `merge`
+/// would clash with `sui_rpc::merge::Merge::merge` on the proto types.
+mod status_details {
+    use prost::Message as _;
+    use sui_rpc::proto::google::rpc::{ErrorInfo, Status};
+    use sui_rpc::proto::sui::rpc::v2::ErrorReason;
+
+    /// Whether `details` decode as a `google.rpc.Status` and one of its
+    /// details is an `ErrorInfo` whose reason is `BELOW_EARLIEST_AVAILABLE`.
+    /// Bytes or a detail that fail to decode count as absent.
+    pub(super) fn has_below_earliest_available(details: &[u8]) -> bool {
+        let Ok(status) = Status::decode(details) else {
+            return false;
+        };
+        status
+            .details
+            .iter()
+            .filter_map(|detail| detail.to_msg::<ErrorInfo>().ok())
+            .any(|error_info| {
+                error_info.reason == ErrorReason::BelowEarliestAvailable.as_str_name()
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1714,6 +1727,7 @@ mod tests {
     use proto::ledger_service_server::{LedgerService, LedgerServiceServer};
     use sui_rpc::field::FieldMaskTree;
     use sui_rpc::merge::Merge;
+    use sui_rpc::proto::google::rpc::{ErrorInfo, Status as RpcStatusDetails};
     use sui_types::digests::CheckpointContentsDigest;
     use sui_types::effects::EffectsObjectChange;
     use sui_types::effects::{TransactionEffects, TransactionEffectsAPI};
@@ -2028,11 +2042,13 @@ mod tests {
                 prost_types::Any::from_msg(&error_info).expect("an ErrorInfo always encodes"),
             ],
         };
-        tonic::Status::with_details(
-            code,
-            BELOW_EARLIEST_AVAILABLE_MESSAGE,
-            details.encode_to_vec().into(),
-        )
+        // `Any::from_msg` holds the prost encoding of `details` in `value`,
+        // so no `prost::Message` import is needed here, where its `merge`
+        // would clash with `Merge::merge`.
+        let encoded = prost_types::Any::from_msg(&details)
+            .expect("a google.rpc.Status always encodes")
+            .value;
+        tonic::Status::with_details(code, BELOW_EARLIEST_AVAILABLE_MESSAGE, encoded.into())
     }
 
     /// Sui's answer for pruned data, `OutOfRange` with a
