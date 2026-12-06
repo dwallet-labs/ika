@@ -596,8 +596,12 @@ async fn test_split_idle_status_vote_does_not_reach_consensus() {
     // Send one EdDSA sign request to validators 0 and 1 ONLY.
     // Validators 2 and 3 don't receive the request, so they remain idle.
     let test_message = b"split-vote-test-message".to_vec();
-    for i in 0..2 {
-        test_state.network_owned_address_sign_request_senders[i]
+    for sender in test_state
+        .network_owned_address_sign_request_senders
+        .iter()
+        .take(2)
+    {
+        sender
             .send(NetworkOwnedAddressSignRequest {
                 message: test_message.clone(),
                 curve: DWalletCurve::Curve25519,
