@@ -349,8 +349,10 @@ with `OutOfRange` and an `ErrorInfo` whose reason is
 `BELOW_EARLIEST_AVAILABLE`. The gRPC client maps that answer to
 `TransportError::BelowEarliestAvailable`, and the ratchet accepts it as
 `NotFound` too (`TransportError::is_not_found_or_below_earliest_available`).
-On a `sui-state-mirrored` node the relay delivers that answer as `Network`,
-which takes no fallback.
+A relay sends that answer to a `sui-state-mirrored` node as `NotFound`. When
+every reached peer runs this code and answers so, the mirrored node receives
+`NotFound` and takes the same fallbacks as for `NotFound`. If any reached peer
+answers `Internal` instead, the mirrored node still receives `Network`.
 The gRPC client maps the epoch-record "not found" status to
 `TransportError::NotFound` for exactly this reason: it used to collapse into
 a retryable `Network` error, which made a boot against a history-less source

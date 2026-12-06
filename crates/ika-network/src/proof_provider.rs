@@ -490,9 +490,11 @@ pub fn recover_pruned_proof(
 
 fn record_proof_build_failure(metrics: &ProofProviderMetrics, kind: &str, err: &TransportError) {
     let reason = match err {
-        TransportError::NotFound(_) => "not_found",
+        // Sui's below-earliest-available answer is the pruned-data answer Sui
+        // 1.83 gave as `NotFound`, so it counts under the same label.
+        TransportError::NotFound(_) | TransportError::BelowEarliestAvailable(_) => "not_found",
         TransportError::Encoding(_) => "encoding",
-        TransportError::Network(_) | TransportError::BelowEarliestAvailable(_) => "network",
+        TransportError::Network(_) => "network",
         TransportError::TooLarge(_) => "too_large",
     };
     metrics
@@ -1781,13 +1783,13 @@ mod tests {
     }
 
     /// A proof build that fails with `BelowEarliestAvailable` is counted
-    /// under the failure reason "network", as a `Network` failure is, so the
-    /// failure metric keeps its labels.
+    /// under the failure reason "not_found", as Sui 1.83's `NotFound` for
+    /// pruned data was, and not under "network".
     ///
-    /// Fault: give `BelowEarliestAvailable` its own label, or any label other
-    /// than "network", in `record_proof_build_failure`; this test then fails.
+    /// Fault: count `BelowEarliestAvailable` under "network" in
+    /// `record_proof_build_failure` again; this test then fails.
     #[test]
-    fn a_below_earliest_available_build_failure_is_counted_as_network() {
+    fn a_below_earliest_available_build_failure_is_counted_as_not_found() {
         let metrics = ProofProviderMetrics::new_for_testing();
         record_proof_build_failure(
             &metrics,
@@ -1797,9 +1799,16 @@ mod tests {
         assert_eq!(
             metrics
                 .proof_build_failures_total
-                .with_label_values(&["object", "network"])
+                .with_label_values(&["object", "not_found"])
                 .get(),
             1
+        );
+        assert_eq!(
+            metrics
+                .proof_build_failures_total
+                .with_label_values(&["object", "network"])
+                .get(),
+            0
         );
     }
 

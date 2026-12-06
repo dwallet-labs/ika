@@ -499,6 +499,9 @@ impl SuiMirrorProofProvider {
         let reason = match err {
             TransportError::NotFound(_) => "not_found",
             TransportError::Encoding(_) => "encoding",
+            // `BelowEarliestAvailable` never reaches a mirrored client: the
+            // relay server sends it as `NotFound`. The arm only keeps the
+            // match whole.
             TransportError::Network(_) | TransportError::BelowEarliestAvailable(_) => "network",
             TransportError::TooLarge(_) => "too_large",
         };
@@ -1184,45 +1187,70 @@ mod tests {
     }
 
     /// A relay whose own Sui read answered `BelowEarliestAvailable` sends it
-    /// as an internal error, and the mirrored node receives `Network`, never
-    /// `NotFound` or `BelowEarliestAvailable`. So a peer cannot make a
-    /// mirrored node take a pruned-data fallback; across the relay only an
-    /// all-peers `NotFound` means the data is absent.
+    /// as `NotFound` with its message, through the server's `map_err`.
+    /// (a) When every reached peer sends it, the mirrored node receives
+    /// `NotFound` and takes the same pruned-data fallbacks as for `NotFound`.
+    /// (b) When another reached peer answers `Internal` instead, the mirrored
+    /// node receives `Network`: across the relay, `NotFound` still needs every
+    /// reached peer to agree.
     ///
-    /// Fault: map `BelowEarliestAvailable` to a `NotFound` status in the
-    /// server's `map_err`; the mirrored node then receives `NotFound` and
-    /// this test fails.
+    /// Fault: make `map_err` send `BelowEarliestAvailable` as `Internal`
+    /// again; in (a) the mirrored node then receives `Network` and this test
+    /// fails.
     #[tokio::test]
-    async fn a_relayed_below_earliest_available_answer_reaches_a_mirrored_node_as_network() {
-        let relayed = crate::sui_state_mirror::map_err(TransportError::BelowEarliestAvailable(
-            "requested data below earliest available; lowest available checkpoint is 9".into(),
-        ));
-        assert_ne!(relayed.status(), StatusCode::NotFound);
+    async fn a_relayed_below_earliest_available_answer_reaches_a_mirrored_node_as_not_found() {
+        let pruned = || {
+            TransportError::BelowEarliestAvailable(
+                "requested data below earliest available; lowest available checkpoint is 9".into(),
+            )
+        };
+        let relayed = crate::sui_state_mirror::map_err(pruned());
+        assert_eq!(relayed.status(), StatusCode::NotFound);
+        assert!(
+            !is_service_unimplemented(&relayed),
+            "the relayed NotFound must carry its message, or it reads as a route miss"
+        );
 
-        let serving = build_network(|router| {
+        let pruned_relay = build_network(|router| {
             router.add_rpc_service(SuiStateMirrorServer::new(StubMirror {
-                full_checkpoint_error: Some(TransportError::BelowEarliestAvailable(
-                    "requested data below earliest available; lowest available checkpoint is 9"
-                        .into(),
-                )),
+                full_checkpoint_error: Some(pruned()),
+                ..Default::default()
+            }))
+        });
+        let failing_relay = build_network(|router| {
+            router.add_rpc_service(SuiStateMirrorServer::new(StubMirror {
+                full_checkpoint_error: Some(TransportError::Network("fullnode down".into())),
                 ..Default::default()
             }))
         });
         let consumer = build_network(|router| router);
-        let serving_id = consumer.connect(serving.local_addr()).await.unwrap();
+        let pruned_id = consumer.connect(pruned_relay.local_addr()).await.unwrap();
+        let failing_id = consumer.connect(failing_relay.local_addr()).await.unwrap();
         let metrics = ProofProviderMetrics::new(&prometheus::Registry::new());
-        let transport = SuiMirrorTransport::new(SuiMirrorPeers::scoped(
+
+        // (a) The only reached peer answers that the data is pruned.
+        let only_pruned = SuiMirrorTransport::new(SuiMirrorPeers::scoped(
             consumer.clone(),
-            vec![serving_id],
+            vec![pruned_id],
+            metrics.clone(),
+        ));
+        let error = only_pruned.get_full_checkpoint(5).await.unwrap_err();
+        assert!(
+            matches!(error, TransportError::NotFound(_)),
+            "a pruned-data answer from every reached peer must arrive as NotFound, got {error:?}"
+        );
+
+        // (b) One peer answers pruned, the other answers Internal.
+        let mixed = SuiMirrorTransport::new(SuiMirrorPeers::scoped(
+            consumer.clone(),
+            vec![pruned_id, failing_id],
             metrics,
         ));
-
-        let error = transport.get_full_checkpoint(5).await.unwrap_err();
+        let error = mixed.get_full_checkpoint(5).await.unwrap_err();
         assert!(
             matches!(error, TransportError::Network(_)),
-            "a relayed pruned-data answer must reach a mirrored node as Network, got {error:?}"
+            "a peer answering Internal must keep the verdict Network, got {error:?}"
         );
-        assert!(!error.is_not_found_or_below_earliest_available());
     }
 
     /// A relay failure of `BelowEarliestAvailable` is counted under the

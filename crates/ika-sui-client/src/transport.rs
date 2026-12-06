@@ -119,9 +119,11 @@ pub enum TransportError {
     /// detail whose reason is `BELOW_EARLIEST_AVAILABLE`. Sui 1.83 answered
     /// the same read with `NotFound`.
     ///
-    /// Every caller treats this exactly as `Network`, except a reader that
-    /// has its own fallback for pruned data and asks
-    /// [`TransportError::is_not_found_or_below_earliest_available`].
+    /// Every caller treats this exactly as `Network`, with three exceptions.
+    /// A reader that has its own fallback for pruned data asks
+    /// [`TransportError::is_not_found_or_below_earliest_available`]. The
+    /// mirror relay server sends it to a mirrored node as `NotFound`. The
+    /// proof-build failure metric counts it under "not_found".
     #[error("below earliest available: {0}")]
     BelowEarliestAvailable(String),
 }
