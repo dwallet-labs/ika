@@ -327,6 +327,19 @@ pub struct DynamicFieldPage {
     pub next_page_token: Option<Vec<u8>>,
 }
 
+/// What a walk of a collection's dynamic fields accepts when the source
+/// listed a child but left it out of the page because it could not prove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicFieldsRead {
+    /// The page is taken without that child. A walk over many independent
+    /// entries, such as the request lists, must not lose every entry because
+    /// one cannot be proven.
+    SkipsAllowed,
+    /// The collection must be read whole, such as a table stored in chunks:
+    /// a page that leaves out a listed child is a failed answer.
+    Whole,
+}
+
 /// A live stream of certified checkpoint summaries (summary + BLS signature
 /// only — no contents/objects). `'static` and `Send` so it can be driven from
 /// a spawned task.
@@ -467,6 +480,21 @@ pub trait SuiTransport: Send + Sync {
         page_size: Option<u32>,
         page_token: Option<Vec<u8>>,
     ) -> Result<DynamicFieldPage, TransportError>;
+    /// [`Self::list_dynamic_fields`] for a collection that must be read whole
+    /// ([`DynamicFieldsRead::Whole`]): a page that leaves out a child the
+    /// source listed is an error, never a short page. The default is the plain
+    /// listing, which is right for a transport over a Sui fullnode: its listing
+    /// leaves no child out, and the caller then fetches every listed child. A
+    /// transport whose pages can leave children out overrides it.
+    async fn list_dynamic_fields_whole(
+        &self,
+        parent: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+    ) -> Result<DynamicFieldPage, TransportError> {
+        self.list_dynamic_fields(parent, page_size, page_token)
+            .await
+    }
 
     // -- transactions -----------------------------------------------------------------------
     async fn get_transaction(

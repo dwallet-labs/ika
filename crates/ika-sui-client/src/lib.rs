@@ -28,7 +28,7 @@ use std::time::Duration;
 use sui_types::base_types::{EpochId, ObjectRef};
 use sui_types::base_types::{ObjectID, SuiAddress};
 use sui_types::clock::Clock;
-use sui_types::collection_types::Entry;
+use sui_types::collection_types::{Entry, Table};
 use sui_types::digests::ChainIdentifier as SuiNetworkChainIdentifier;
 use sui_types::dynamic_field::Field;
 use sui_types::transaction::ObjectArg;
@@ -842,6 +842,19 @@ where
         network_decryption_key: &DWalletNetworkEncryptionKey,
         epoch: EpochId,
     ) -> IkaResult<DWalletNetworkEncryptionKeyData> {
+        self.get_network_encryption_key_with_local_dkg_output(network_decryption_key, epoch, None)
+            .await
+    }
+
+    /// [`Self::get_network_encryption_key_with_full_data_by_epoch`], given the
+    /// key's DKG output when the caller holds a copy of it: the chain's DKG
+    /// table is then not read, and the copy is returned in its place.
+    pub async fn get_network_encryption_key_with_local_dkg_output(
+        &self,
+        network_decryption_key: &DWalletNetworkEncryptionKey,
+        epoch: EpochId,
+        local_network_dkg_public_output: Option<Vec<u8>>,
+    ) -> IkaResult<DWalletNetworkEncryptionKeyData> {
         // Count every chain-side fetch of the heavy blob fields so
         // off-chain-mode tests can assert this path is not hit when
         // the off-chain pipeline is active.
@@ -852,7 +865,11 @@ where
         crate::metrics::CHAIN_BLOB_READ_NETWORK_KEY_FULL_DATA
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner
-            .get_network_encryption_key_with_full_data_by_epoch(network_decryption_key, epoch)
+            .get_network_encryption_key_with_local_dkg_output(
+                network_decryption_key,
+                epoch,
+                local_network_dkg_public_output,
+            )
             .await
             .map_err(|e| {
                 self.sui_client_metrics
@@ -994,16 +1011,30 @@ pub trait SuiClientInner: Send + Sync {
         &self,
         network_decryption_key: &DWalletNetworkEncryptionKey,
         epoch: EpochId,
+    ) -> Result<DWalletNetworkEncryptionKeyData, Self::Error> {
+        self.get_network_encryption_key_with_local_dkg_output(network_decryption_key, epoch, None)
+            .await
+    }
+
+    /// See [`SuiClient::get_network_encryption_key_with_local_dkg_output`].
+    async fn get_network_encryption_key_with_local_dkg_output(
+        &self,
+        network_decryption_key: &DWalletNetworkEncryptionKey,
+        epoch: EpochId,
+        local_network_dkg_public_output: Option<Vec<u8>>,
     ) -> Result<DWalletNetworkEncryptionKeyData, Self::Error>;
 
+    /// The table of `epoch_id`'s chunked reconfiguration output, as the epoch
+    /// table `table_id` holds it.
     async fn get_current_reconfiguration_public_output(
         &self,
         epoch_id: EpochId,
         table_id: ObjectID,
-    ) -> Result<ObjectID, Self::Error>;
+    ) -> Result<Table, Self::Error>;
 
-    async fn read_table_vec_as_raw_bytes(&self, table_id: ObjectID)
-    -> Result<Vec<u8>, Self::Error>;
+    /// The bytes of the `TableVec` whose table is `table`, read whole: an
+    /// incomplete set of chunks is an error, never bytes with a hole.
+    async fn read_table_vec_as_raw_bytes(&self, table: &Table) -> Result<Vec<u8>, Self::Error>;
 
     async fn get_system_inner(
         &self,
@@ -1205,16 +1236,24 @@ mod rpc_vs_response_error_tests {
         ) -> Result<DWalletNetworkEncryptionKeyData, Self::Error> {
             unimplemented!("not exercised")
         }
+        async fn get_network_encryption_key_with_local_dkg_output(
+            &self,
+            _network_decryption_key: &DWalletNetworkEncryptionKey,
+            _epoch: EpochId,
+            _local_network_dkg_public_output: Option<Vec<u8>>,
+        ) -> Result<DWalletNetworkEncryptionKeyData, Self::Error> {
+            unimplemented!("not exercised")
+        }
         async fn get_current_reconfiguration_public_output(
             &self,
             _epoch_id: EpochId,
             _table_id: ObjectID,
-        ) -> Result<ObjectID, Self::Error> {
+        ) -> Result<Table, Self::Error> {
             unimplemented!("not exercised")
         }
         async fn read_table_vec_as_raw_bytes(
             &self,
-            _table_id: ObjectID,
+            _table: &Table,
         ) -> Result<Vec<u8>, Self::Error> {
             unimplemented!("not exercised")
         }

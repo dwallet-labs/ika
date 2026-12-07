@@ -508,6 +508,9 @@ next epoch inherits.
      digest the certificate pins — because the chain's V1/V2 anchor
      would fail the DKG-digest gate and, via the handoff hydration
      path, file a divergent DKG digest for this epoch's attestation.
+     When the validator holds that off-chain copy, the read does not
+     fetch the chain's DKG table at all; it fetches that table, whole,
+     only when the validator holds no copy.
      The set is empty in every healthy flow — non-validators never run
      adoption at all — so the v4 no-steady-state-chain-read invariant
      holds exactly (asserted by the

@@ -115,6 +115,18 @@ impl SuiTransport for RetainedFullnodeTransport {
             .list_dynamic_fields(parent, page_size, page_token)
             .await
     }
+    async fn list_dynamic_fields_whole(
+        &self,
+        parent: ObjectID,
+        page_size: Option<u32>,
+        page_token: Option<Vec<u8>>,
+    ) -> Result<DynamicFieldPage, TransportError> {
+        // To the inner transport, as every listing goes: the retained store
+        // holds no dynamic fields.
+        self.inner
+            .list_dynamic_fields_whole(parent, page_size, page_token)
+            .await
+    }
     async fn get_transaction(
         &self,
         tx: TransactionDigest,
